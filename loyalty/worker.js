@@ -247,7 +247,7 @@ async function api(req, env, url, ctx) {
       const t = await makeSession(env, { id: null, name: 'Admin', role: 'admin' });
       return json({ ok: true, role: 'admin' }, 200, { 'set-cookie': cookie(t, 43200) });
     }
-    const st = await env.DB.prepare('SELECT s.*, b.name AS branch_name FROM staff s JOIN branches b ON b.id = s.branch_id WHERE s.name = ? AND s.active = 1').bind(name).first();
+    const st = await env.DB.prepare('SELECT s.*, b.name AS branch_name FROM staff s JOIN branches b ON b.id = s.branch_id WHERE s.name = ? COLLATE NOCASE AND s.active = 1').bind(name).first();
     if (!st || !(await verifyPin(pin, st.pin_hash))) return fail('بيانات الدخول غير صحيحة', 401);
     await cleared();
     const t = await makeSession(env, { id: st.id, name: st.name, role: 'cashier', branch_id: st.branch_id, branch_name: st.branch_name });
@@ -451,7 +451,7 @@ async function api(req, env, url, ctx) {
     if (name.length < 2 || name.toLowerCase() === 'admin') return fail('اسم غير صالح');
     if (!/^\d{4,8}$/.test(pin)) return fail('الرقم السري 4 إلى 8 أرقام');
     if (!(await env.DB.prepare('SELECT 1 FROM branches WHERE id = ?').bind(Number(body.branch_id)).first())) return fail('فرع غير صحيح');
-    if (await env.DB.prepare('SELECT 1 FROM staff WHERE name = ?').bind(name).first()) return fail('الاسم مستخدم', 409);
+    if (await env.DB.prepare('SELECT 1 FROM staff WHERE name = ? COLLATE NOCASE').bind(name).first()) return fail('الاسم مستخدم', 409);
     await env.DB.prepare('INSERT INTO staff (name, pin_hash, branch_id, created_at) VALUES (?,?,?,?)').bind(name, await hashPin(pin), Number(body.branch_id), Date.now()).run();
     return json({ ok: true });
   }
