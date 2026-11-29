@@ -117,6 +117,7 @@ function logTx(env, c, s, type, o = {}) {
 // ---------- Google Wallet ----------
 // Needs env.GOOGLE_WALLET_ISSUER_ID (plain var) and env.GOOGLE_SERVICE_ACCOUNT (secret: the service-account JSON key).
 // Without them the feature stays off and the button is hidden.
+// Even with them, customers see the button only when GOOGLE_WALLET_PUBLIC="1"; before that use /card?wallet=test.
 const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const b64urlStr = (s) => b64url(enc.encode(s));
 const walletReady = (env) => !!(env.GOOGLE_WALLET_ISSUER_ID && env.GOOGLE_SERVICE_ACCOUNT);
@@ -212,7 +213,7 @@ async function api(req, env, url, ctx) {
     const c = await findCustomer(env, q);
     if (!c) { await addHit(env, missKey, 600000); return fail('لم نجد بطاقة بهذا الرقم', 404); }
     const cfg = await getSettings(env);
-    return json({ ...cardView(c, cfg), name: c.name.split(' ')[0], wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env) });
+    return json({ ...cardView(c, cfg), name: c.name.split(' ')[0], wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
   }
 
   // public: a customer creates their own card on /card (name + phone)
@@ -230,7 +231,7 @@ async function api(req, env, url, ctx) {
     await logTx(env, { id: r.meta.last_row_id, cups: 0 }, { name: SELF }, 'register', { note: 'تسجيل ذاتي من صفحة البطاقة' }).run();
     const cfg = await getSettings(env);
     const row = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(r.meta.last_row_id).first();
-    return json({ ...cardView(row, cfg), name: row.name.split(' ')[0], wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env) });
+    return json({ ...cardView(row, cfg), name: row.name.split(' ')[0], wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -256,6 +257,10 @@ async function api(req, env, url, ctx) {
 
   const s = await getSession(req, env);
   if (!s) return fail('يجب تسجيل الدخول', 401);
+  // a cashier who was turned off in /admin is signed out on the next request, not when the session expires
+  if (s.role === 'cashier' && !(await env.DB.prepare('SELECT 1 FROM staff WHERE id = ? AND active = 1').bind(s.id).first())) {
+    return json({ error: 'تم إيقاف هذا الحساب' }, 401, { 'set-cookie': cookie('', 0) });
+  }
   if (path === '/api/me') return json(s);
 
   // ---- cashier ----
@@ -586,7 +591,8 @@ function show(c){
  +'<div class="qr">'+qrSvg(c.card_code)+'<small>'+esc(c.card_code)+'</small></div></div></div>';
  setTimeout(function(){var l=document.querySelector('.v60 .lvl');if(l)l.style.transform='translateY('+((1-f)*86)+'px)'},150);
  var w='';if(c.wallet_apple_url)w+='<a class="pri" style="display:block;text-align:center;text-decoration:none;margin-top:10px;padding:12px;border-radius:10px;background:#000;color:#fff" href="'+esc(c.wallet_apple_url)+'">إضافة إلى Apple Wallet</a>';
- var gurl=c.google_wallet?'/wallet/google/'+c.card_code:c.wallet_google_url;
+ // until Google approves publishing, only the test link /card?wallet=test shows the button
+ var gurl=c.google_wallet&&(c.wallet_public||/[?&]wallet=test/.test(location.search))?'/wallet/google/'+c.card_code:c.wallet_google_url;
  if(gurl)w+='<a class="pri" style="display:block;text-align:center;text-decoration:none;margin-top:10px;padding:12px;border-radius:10px;background:#1a73e8;color:#fff" href="'+esc(gurl)+'">إضافة إلى Google Wallet</a>';
  $('out').innerHTML=h+w+'<p style="text-align:center"><a href="/card" id="other">بحث برقم آخر</a></p>';
  $('other').onclick=function(){remember(null)};
