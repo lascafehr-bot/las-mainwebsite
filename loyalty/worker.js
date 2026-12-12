@@ -2,7 +2,7 @@
 // Secret required: ADMIN_PASSWORD (also used to sign session cookies).
 // Pages: /card (customer), /c/<code>, /staff (cashier), /admin.
 
-import { WALLET_IMG } from './wallet-assets.js';
+import { WALLET_IMG, WALLET_BUTTON } from './wallet-assets.js';
 
 const RIYADH_OFFSET = 3 * 3600 * 1000; // UTC+3, no daylight saving
 const NO_NAME = 'عميل'; // placeholder for imported customers without a name
@@ -132,29 +132,38 @@ async function signJwt(sa, claims) {
 
 const walletClassId = (env) => env.GOOGLE_WALLET_ISSUER_ID + '.las_loyalty_v1';
 const walletClass = (env, origin) => ({
-  id: walletClassId(env), issuerName: 'LAS CAFE', programName: 'بطاقة ولاء لاس', countryCode: 'SA', hexBackgroundColor: '#3d4864', reviewStatus: 'UNDER_REVIEW',
+  id: walletClassId(env), issuerName: 'LAS CAFE', programName: 'بطاقة ولاء لاس', countryCode: 'SA', hexBackgroundColor: '#3d4864', reviewStatus: 'UNDER_REVIEW', accountNameLabel: 'الاسم',
+  classTemplateInfo: { cardTemplateOverride: { cardRowTemplateInfos: [{ threeItems: {
+    startItem: { firstValue: { fields: [{ fieldPath: 'object.accountName' }] } },
+    middleItem: { firstValue: { fields: [{ fieldPath: 'object.secondaryLoyaltyPoints.balance' }] } },
+    endItem: { firstValue: { fields: [{ fieldPath: 'object.loyaltyPoints.balance' }] } },
+  } }] } },
   programLogo: { sourceUri: { uri: origin + '/wallet/logo.png' }, contentDescription: { defaultValue: { language: 'ar', value: 'LAS CAFE' } } },
 });
 // The parts that change with stamps. Sent in the save link and again as a PATCH on every stamp/redeem.
 const walletVariable = (c, cfg, origin) => ({
+  accountName: c.name,
   loyaltyPoints: { label: 'النقاط', balance: { int: c.points } },
-  secondaryLoyaltyPoints: { label: 'الأختام', balance: { string: c.cups + ' / ' + cfg.cups } },
-  heroImage: { sourceUri: { uri: origin + '/wallet/hero/' + Math.min(c.cups, 5) + '.png' }, contentDescription: { defaultValue: { language: 'ar', value: 'الأختام' } } },
+  secondaryLoyaltyPoints: { label: 'الأختام', balance: { string: '\u2066' + c.cups + ' / ' + cfg.cups + '\u2069' } },
+  heroImage: { sourceUri: { uri: origin + '/wallet/hero/' + Math.min(c.cups, 5) + '.png?v=2' }, contentDescription: { defaultValue: { language: 'ar', value: 'الأختام' } } },
   textModulesData: [{ id: 'status', header: 'المشروب المجاني', body: c.cups >= cfg.cups ? 'جاهز! اطلب من الكاشير' : 'باقي ' + (cfg.cups - c.cups) + ' للحصول عليه' }],
 });
 const walletObjectId = (env, c) => env.GOOGLE_WALLET_ISSUER_ID + '.' + c.card_code;
 
 async function walletSaveUrl(env, c, cfg, origin) {
   const sa = serviceAccount(env);
-  const obj = { id: walletObjectId(env, c), classId: walletClassId(env), state: 'ACTIVE', accountId: c.card_code, accountName: c.name,
+  const obj = { id: walletObjectId(env, c), classId: walletClassId(env), state: 'ACTIVE', accountId: c.card_code,
     barcode: { type: 'QR_CODE', value: c.card_code, alternateText: c.card_code }, ...walletVariable(c, cfg, origin) };
+  // the class already exists in Google (walletSync keeps it current); leaving it out keeps the link
+  // under Google's ~1800-character safe length, above which saving can fail on phones
   const jwt = await signJwt(sa, { iss: sa.client_email, aud: 'google', typ: 'savetowallet', iat: Math.floor(Date.now() / 1000), origins: [origin],
-    payload: { loyaltyClasses: [walletClass(env, origin)], loyaltyObjects: [obj] } });
+    payload: { loyaltyObjects: [obj] } });
   return 'https://pay.google.com/gp/v/save/' + jwt;
 }
 
 // Best effort: if this customer saved the pass, refresh it. A 404 (never saved) or any failure is ignored.
-async function walletSync(env, c, cfg, origin) {
+// withClass also pushes the card layout: a save link never changes a class or card that already exists.
+async function walletSync(env, c, cfg, origin, withClass) {
   try {
     const sa = serviceAccount(env), now = Math.floor(Date.now() / 1000);
     const assertion = await signJwt(sa, { iss: sa.client_email, scope: 'https://www.googleapis.com/auth/wallet_object.issuer', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 });
@@ -162,8 +171,13 @@ async function walletSync(env, c, cfg, origin) {
       body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + assertion });
     const { access_token } = await t.json();
     if (!access_token) return;
-    await fetch('https://walletobjects.googleapis.com/walletobjects/v1/loyaltyObject/' + encodeURIComponent(walletObjectId(env, c)),
-      { method: 'PATCH', headers: { authorization: 'Bearer ' + access_token, 'content-type': 'application/json' }, body: JSON.stringify(walletVariable(c, cfg, origin)) });
+    const patch = async (kind, id, data) => {
+      const r = await fetch('https://walletobjects.googleapis.com/walletobjects/v1/' + kind + '/' + encodeURIComponent(id),
+        { method: 'PATCH', headers: { authorization: 'Bearer ' + access_token, 'content-type': 'application/json' }, body: JSON.stringify(data) });
+      if (!r.ok && r.status !== 404) console.log('wallet ' + kind + ' ' + r.status + ' ' + (await r.text()).slice(0, 300));
+    };
+    if (withClass) await patch('loyaltyClass', walletClassId(env), walletClass(env, origin));
+    await patch('loyaltyObject', walletObjectId(env, c), walletVariable(c, cfg, origin));
   } catch { /* ignore */ }
 }
 const syncWallet = (env, ctx, c, cfg, origin) => { if (walletReady(env) && ctx) ctx.waitUntil(walletSync(env, c, cfg, origin)); };
@@ -475,6 +489,7 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname.startsWith('/api/')) return await api(req, env, url, ctx);
+      if (url.pathname === '/wallet/button.svg') return new Response(WALLET_BUTTON, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' } });
       if (url.pathname === '/wallet/logo.png') return pngResponse(WALLET_IMG.logo);
       const hero = url.pathname.match(/^\/wallet\/hero\/([0-5])\.png$/);
       if (hero) return pngResponse(WALLET_IMG.hero[Number(hero[1])]);
@@ -483,7 +498,9 @@ export default {
         if (!walletReady(env)) return new Response('Google Wallet is not configured', { status: 404 });
         const c = await env.DB.prepare('SELECT * FROM customers WHERE card_code = ?').bind(gw[1].toUpperCase()).first();
         if (!c) return new Response('Card not found', { status: 404 });
-        return Response.redirect(await walletSaveUrl(env, c, await getSettings(env), url.origin), 302);
+        const cfg = await getSettings(env);
+        if (ctx) ctx.waitUntil(walletSync(env, c, cfg, url.origin, true));
+        return Response.redirect(await walletSaveUrl(env, c, cfg, url.origin), 302);
       }
       if (url.pathname === '/' ) return Response.redirect(url.origin + '/card', 302);
       if (url.pathname === '/card' || url.pathname.startsWith('/c/')) return html(customerPage());
@@ -593,7 +610,7 @@ function show(c){
  var w='';if(c.wallet_apple_url)w+='<a class="pri" style="display:block;text-align:center;text-decoration:none;margin-top:10px;padding:12px;border-radius:10px;background:#000;color:#fff" href="'+esc(c.wallet_apple_url)+'">إضافة إلى Apple Wallet</a>';
  // until Google approves publishing, only the test link /card?wallet=test shows the button
  var gurl=c.google_wallet&&(c.wallet_public||/[?&]wallet=test/.test(location.search))?'/wallet/google/'+c.card_code:c.wallet_google_url;
- if(gurl)w+='<a class="pri" style="display:block;text-align:center;text-decoration:none;margin-top:10px;padding:12px;border-radius:10px;background:#1a73e8;color:#fff" href="'+esc(gurl)+'">إضافة إلى Google Wallet</a>';
+ if(gurl)w+='<a style="display:block;text-align:center;margin-top:14px;padding:8px" href="'+esc(gurl)+'"><img src="/wallet/button.svg" width="312" height="50" alt="إضافة إلى محفظة Google" style="max-width:100%;height:auto"></a>';
  $('out').innerHTML=h+w+'<p style="text-align:center"><a href="/card" id="other">بحث برقم آخر</a></p>';
  $('other').onclick=function(){remember(null)};
 }
