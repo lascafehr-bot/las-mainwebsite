@@ -107,6 +107,9 @@ async function findCustomer(env, q) {
 const getRewards = (env) =>
   env.DB.prepare('SELECT id, name, points FROM rewards WHERE active = 1 ORDER BY points, id').all().then((r) => r.results, () => []);
 
+// customers see the list only when REWARDS_PUBLIC is 1; before that /card?rewards=test shows it for checking
+const publicRewards = (env, url) => (env.REWARDS_PUBLIC === '1' || url.searchParams.get('rewards') === 'test' ? getRewards(env) : []);
+
 const cardView = (c, cfg) => ({
   name: c.name, card_code: c.card_code, cups: c.cups, cups_per_reward: cfg.cups, points: c.points,
   free_drinks: c.cups >= cfg.cups ? 1 : 0, rewards_redeemed: c.rewards_redeemed,
@@ -231,7 +234,7 @@ async function api(req, env, url, ctx) {
     const c = await findCustomer(env, q);
     if (!c) { await addHit(env, missKey, 600000); return fail('لم نجد بطاقة بهذا الرقم', 404); }
     const cfg = await getSettings(env);
-    return json({ ...cardView(c, cfg), name: c.name.split(' ')[0], rewards: await getRewards(env), wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
+    return json({ ...cardView(c, cfg), name: c.name.split(' ')[0], rewards: await publicRewards(env, url), wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
   }
 
   // public: a customer creates their own card on /card (name + phone)
@@ -249,7 +252,7 @@ async function api(req, env, url, ctx) {
     await logTx(env, { id: r.meta.last_row_id, cups: 0 }, { name: SELF }, 'register', { note: 'تسجيل ذاتي من صفحة البطاقة' }).run();
     const cfg = await getSettings(env);
     const row = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(r.meta.last_row_id).first();
-    return json({ ...cardView(row, cfg), name: row.name.split(' ')[0], rewards: await getRewards(env), wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
+    return json({ ...cardView(row, cfg), name: row.name.split(' ')[0], rewards: await publicRewards(env, url), wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -664,7 +667,7 @@ function show(c){
  $('out').innerHTML=h+w+rh+'<p style="text-align:center"><a href="/card" id="other">بحث برقم آخر</a></p>';
  $('other').onclick=function(){remember(null)};
 }
-async function find(q){try{show(await call('/api/public/card?'+q))}catch(e){
+async function find(q){try{show(await call('/api/public/card?'+q+(/[?&]rewards=test/.test(location.search)?'&rewards=test':'')))}catch(e){
  if(e.status===404&&q.indexOf('phone=')===0){$('lookup').classList.add('hide');$('reg').classList.remove('hide');$('nm').focus();return}
  $('err').textContent=e.message;$('err').classList.remove('hide');$('lookup').classList.remove('hide')}}
 $('mk').onclick=async function(){$('mk').disabled=true;try{var r=await post('/api/public/register',{name:$('nm').value,phone:$('ph').value});$('reg').classList.add('hide');show(r)}catch(e){$('rerr').textContent=e.message;$('rerr').classList.remove('hide');$('mk').disabled=false}};
