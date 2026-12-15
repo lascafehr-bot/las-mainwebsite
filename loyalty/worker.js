@@ -103,6 +103,10 @@ async function findCustomer(env, q) {
   return phone ? env.DB.prepare('SELECT * FROM customers WHERE phone = ?').bind(phone).first() : null;
 }
 
+// the products customers can get with points; an empty list (e.g. table not created yet) just hides the section
+const getRewards = (env) =>
+  env.DB.prepare('SELECT id, name, points FROM rewards WHERE active = 1 ORDER BY points, id').all().then((r) => r.results, () => []);
+
 const cardView = (c, cfg) => ({
   name: c.name, card_code: c.card_code, cups: c.cups, cups_per_reward: cfg.cups, points: c.points,
   free_drinks: c.cups >= cfg.cups ? 1 : 0, rewards_redeemed: c.rewards_redeemed,
@@ -211,7 +215,7 @@ const LIVE = 't.id NOT IN (SELECT tx_id FROM voided)'; // log rows that still co
 const lastStampAt = async (env, id) =>
   (await env.DB.prepare("SELECT MAX(t.created_at) AS at FROM transactions t WHERE t.customer_id = ? AND t.type = 'stamp' AND " + LIVE).bind(id).first()).at;
 // A stamp can be undone only if nothing later changed this customer's cups or points.
-const NO_LATER = "NOT EXISTS (SELECT 1 FROM transactions x WHERE x.customer_id = t.customer_id AND x.id > t.id AND x.type IN ('stamp','redeem','adjust') AND x.id NOT IN (SELECT tx_id FROM voided))";
+const NO_LATER = "NOT EXISTS (SELECT 1 FROM transactions x WHERE x.customer_id = t.customer_id AND x.id > t.id AND x.type IN ('stamp','redeem','adjust','points_redeem') AND x.id NOT IN (SELECT tx_id FROM voided))";
 
 // ---------- API ----------
 async function api(req, env, url, ctx) {
@@ -227,7 +231,7 @@ async function api(req, env, url, ctx) {
     const c = await findCustomer(env, q);
     if (!c) { await addHit(env, missKey, 600000); return fail('لم نجد بطاقة بهذا الرقم', 404); }
     const cfg = await getSettings(env);
-    return json({ ...cardView(c, cfg), name: c.name.split(' ')[0], wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
+    return json({ ...cardView(c, cfg), name: c.name.split(' ')[0], rewards: await getRewards(env), wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
   }
 
   // public: a customer creates their own card on /card (name + phone)
@@ -245,7 +249,7 @@ async function api(req, env, url, ctx) {
     await logTx(env, { id: r.meta.last_row_id, cups: 0 }, { name: SELF }, 'register', { note: 'تسجيل ذاتي من صفحة البطاقة' }).run();
     const cfg = await getSettings(env);
     const row = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(r.meta.last_row_id).first();
-    return json({ ...cardView(row, cfg), name: row.name.split(' ')[0], wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
+    return json({ ...cardView(row, cfg), name: row.name.split(' ')[0], rewards: await getRewards(env), wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -284,7 +288,7 @@ async function api(req, env, url, ctx) {
     if (!c) return fail('غير مسجل', 404);
     const cfg = await getSettings(env);
     const at = await lastStampAt(env, c.id), mins = at && Date.now() - at < UNDO_MS ? Math.max(1, Math.round((Date.now() - at) / 60000)) : null;
-    return json({ ...cardView(c, cfg), phone: maskPhone(c.phone), min_amount: cfg.minAmount, points_per_riyal: cfg.perRiyal, stamped_minutes_ago: mins });
+    return json({ ...cardView(c, cfg), phone: maskPhone(c.phone), rewards: await getRewards(env), min_amount: cfg.minAmount, points_per_riyal: cfg.perRiyal, stamped_minutes_ago: mins });
   }
 
   if (path === '/api/register' && method === 'POST') {
@@ -360,13 +364,34 @@ async function api(req, env, url, ctx) {
     return json({ ok: true, card: cardView(fresh, cfg) });
   }
 
+  // spend points on a product from the rewards list; the cashier confirms with the customer's last 4 digits
+  if (path === '/api/redeem-points' && method === 'POST') {
+    const deny = needCashier(); if (deny) return deny;
+    const c = await findCustomer(env, body.phone);
+    if (!c) return fail('العميل غير مسجل', 404);
+    const r = await env.DB.prepare('SELECT * FROM rewards WHERE id = ? AND active = 1').bind(Number(body.reward_id)).first();
+    if (!r) return fail('المنتج غير متاح', 404);
+    if (c.points < r.points) return fail('النقاط غير كافية: المطلوب ' + r.points + ' والرصيد ' + c.points, 409);
+    if (String(body.last4 || '') !== c.phone.slice(-4)) {
+      await logTx(env, c, s, 'redeem_failed', { note: 'آخر 4 أرقام غير صحيحة (استبدال نقاط)' }).run();
+      return fail('آخر 4 أرقام من الجوال غير صحيحة', 403);
+    }
+    const up = await env.DB.prepare('UPDATE customers SET points = points - ? WHERE id = ? AND points >= ?').bind(r.points, c.id, r.points).run();
+    if (up.meta.changes === 0) return fail('النقاط غير كافية', 409);
+    await logTx(env, c, s, 'points_redeem', { points_delta: -r.points, note: r.name }).run();
+    const fresh = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(c.id).first();
+    const cfg = await getSettings(env);
+    syncWallet(env, ctx, fresh, cfg, url.origin);
+    return json({ ok: true, item: r.name, spent: r.points, card: cardView(fresh, cfg) });
+  }
+
   // the cashier's own last operations today, with which of them can still be undone
   if (path === '/api/recent' && method === 'GET') {
     const deny = needCashier(); if (deny) return deny;
     const { results } = await env.DB.prepare(
-      "SELECT t.id, t.type, t.amount, t.points_delta, t.created_at, c.name AS customer, substr(c.phone, -4) AS last4, " +
-      "(t.type = 'stamp' AND t.created_at > ?2 AND " + LIVE + " AND " + NO_LATER + ") AS undoable, (t.id IN (SELECT tx_id FROM voided)) AS undone " +
-      "FROM transactions t JOIN customers c ON c.id = t.customer_id WHERE t.staff_id = ?1 AND t.type IN ('stamp','redeem','register') AND t.created_at >= ?3 ORDER BY t.id DESC LIMIT 5"
+      "SELECT t.id, t.type, t.amount, t.points_delta, t.note, t.created_at, c.name AS customer, substr(c.phone, -4) AS last4, " +
+      "(t.type IN ('stamp','points_redeem') AND t.created_at > ?2 AND " + LIVE + " AND " + NO_LATER + ") AS undoable, (t.id IN (SELECT tx_id FROM voided)) AS undone " +
+      "FROM transactions t JOIN customers c ON c.id = t.customer_id WHERE t.staff_id = ?1 AND t.type IN ('stamp','redeem','register','points_redeem') AND t.created_at >= ?3 ORDER BY t.id DESC LIMIT 5"
     ).bind(s.id, Date.now() - UNDO_MS, dayStart(Date.now())).all();
     return json({ items: results });
   }
@@ -374,16 +399,17 @@ async function api(req, env, url, ctx) {
   if (path === '/api/undo' && method === 'POST') {
     const deny = needCashier(); if (deny) return deny;
     const id = Number(body.id);
-    const t = await env.DB.prepare("SELECT t.* FROM transactions t WHERE t.id = ? AND t.type = 'stamp' AND t.staff_id = ? AND t.created_at > ? AND " + NO_LATER).bind(id, s.id, Date.now() - UNDO_MS).first();
+    const t = await env.DB.prepare("SELECT t.* FROM transactions t WHERE t.id = ? AND t.type IN ('stamp','points_redeem') AND t.staff_id = ? AND t.created_at > ? AND " + LIVE + " AND " + NO_LATER).bind(id, s.id, Date.now() - UNDO_MS).first();
     if (!t) return fail('لا يمكن التراجع: مضى أكثر من 5 دقائق أو تغيرت البطاقة بعده. اطلب من المدير', 409);
-    // the primary key makes a second undo of the same stamp impossible
+    // the primary key makes a second undo of the same operation impossible
     const v = await env.DB.prepare('INSERT OR IGNORE INTO voided (tx_id) VALUES (?)').bind(id).run();
     if (v.meta.changes === 0) return fail('تم التراجع مسبقًا', 409);
-    await env.DB.prepare('UPDATE customers SET cups = MAX(cups - 1, 0), points = MAX(points - ?, 0), last_stamp_at = ? WHERE id = ?')
+    if (t.type === 'points_redeem') await env.DB.prepare('UPDATE customers SET points = points - ? WHERE id = ?').bind(t.points_delta, t.customer_id).run(); // delta is negative: points come back
+    else await env.DB.prepare('UPDATE customers SET cups = MAX(cups - 1, 0), points = MAX(points - ?, 0), last_stamp_at = ? WHERE id = ?')
       .bind(t.points_delta, await lastStampAt(env, t.customer_id), t.customer_id).run();
     const c = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(t.customer_id).first();
     const cfg = await getSettings(env);
-    await logTx(env, c, s, 'undo', { amount: t.amount, points_delta: -t.points_delta, note: 'تراجع عن ختم رقم ' + id }).run();
+    await logTx(env, c, s, 'undo', { amount: t.amount, points_delta: -t.points_delta, note: 'تراجع عن ' + (t.type === 'points_redeem' ? 'استبدال نقاط (' + t.note + ')' : 'ختم') + ' رقم ' + id }).run();
     syncWallet(env, ctx, c, cfg, url.origin);
     return json({ ok: true, card: cardView(c, cfg) });
   }
@@ -458,6 +484,27 @@ async function api(req, env, url, ctx) {
       recent: recent.results, branches: branches.results, staff: staff.results,
       settings: Object.fromEntries(EDITABLE.map((k) => [k, cfg.raw[k]])),
     });
+  }
+
+  // the points catalog: edit a price, hide an item, add one
+  if (path === '/api/admin/rewards' && method === 'GET') {
+    const { results } = await env.DB.prepare('SELECT id, name, points, active FROM rewards ORDER BY points, id').all();
+    return json({ items: results });
+  }
+  if (path === '/api/admin/rewards' && method === 'POST') {
+    const name = String(body.name || '').trim().slice(0, 60), points = Number(body.points);
+    if (name.length < 2) return fail('اسم المنتج مطلوب');
+    if (!(Number.isInteger(points) && points > 0 && points <= 100000)) return fail('النقاط غير صحيحة');
+    const active = body.active === false || body.active === 0 ? 0 : 1;
+    if (body.id) {
+      if (await env.DB.prepare('SELECT 1 FROM rewards WHERE name = ? AND id != ?').bind(name, Number(body.id)).first()) return fail('الاسم مستخدم', 409);
+      const up = await env.DB.prepare('UPDATE rewards SET name = ?, points = ?, active = ? WHERE id = ?').bind(name, points, active, Number(body.id)).run();
+      if (up.meta.changes === 0) return fail('المنتج غير موجود', 404);
+    } else {
+      if (await env.DB.prepare('SELECT 1 FROM rewards WHERE name = ?').bind(name).first()) return fail('الاسم مستخدم', 409);
+      await env.DB.prepare('INSERT INTO rewards (name, points, active) VALUES (?,?,?)').bind(name, points, active).run();
+    }
+    return json({ ok: true });
   }
 
   if (path === '/api/admin/staff' && method === 'POST') {
@@ -607,11 +654,14 @@ function show(c){
  +'<div class="row"><div><div class="lbl">الاسم</div><div class="nm">'+esc(c.name)+'</div><div class="lbl" style="margin-top:6px">النقاط <b style="color:var(--fg);font-size:1.1rem">'+c.points+'</b></div></div>'
  +'<div class="qr">'+qrSvg(c.card_code)+'<small>'+esc(c.card_code)+'</small></div></div></div>';
  setTimeout(function(){var l=document.querySelector('.v60 .lvl');if(l)l.style.transform='translateY('+((1-f)*86)+'px)'},150);
+ var rw=c.rewards||[],rh='';
+ if(rw.length){rh='<div class="box" style="margin-top:12px"><h2>استبدل نقاطك</h2><p style="margin:0 0 8px;color:var(--mut)">رصيدك <b style="color:var(--ink)">'+c.points+'</b> نقطة. اطلب المنتج من الكاشير، وسيطلب منك آخر 4 أرقام من جوالك.</p>'
+  +rw.map(function(r){var ok=c.points>=r.points;return '<div style="display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line)'+(ok?'':';opacity:.5')+'"><span>'+esc(r.name)+'</span><b style="white-space:nowrap;color:'+(ok?'var(--copper)':'inherit')+'">'+r.points+' نقطة'+(ok?' ✔':'')+'</b></div>'}).join('')+'</div>'}
  var w='';if(c.wallet_apple_url)w+='<a class="pri" style="display:block;text-align:center;text-decoration:none;margin-top:10px;padding:12px;border-radius:10px;background:#000;color:#fff" href="'+esc(c.wallet_apple_url)+'">إضافة إلى Apple Wallet</a>';
  // until Google approves publishing, only the test link /card?wallet=test shows the button
  var gurl=c.google_wallet&&(c.wallet_public||/[?&]wallet=test/.test(location.search))?'/wallet/google/'+c.card_code:c.wallet_google_url;
  if(gurl)w+='<a style="display:block;text-align:center;margin-top:14px;padding:8px" href="'+esc(gurl)+'"><img src="/wallet/button.svg" width="312" height="50" alt="إضافة إلى محفظة Google" style="max-width:100%;height:auto"></a>';
- $('out').innerHTML=h+w+'<p style="text-align:center"><a href="/card" id="other">بحث برقم آخر</a></p>';
+ $('out').innerHTML=h+w+rh+'<p style="text-align:center"><a href="/card" id="other">بحث برقم آخر</a></p>';
  $('other').onclick=function(){remember(null)};
 }
 async function find(q){try{show(await call('/api/public/card?'+q))}catch(e){
@@ -663,20 +713,25 @@ function render(c){cur=c;
  if(c.name==='عميل')h+='<div class="msg err">العميل بدون اسم، اسأله عن اسمه</div><input id="nn" placeholder="اسم العميل" autocomplete="off"><button class="pri alt" id="sn">حفظ الاسم</button>';
  if(c.free_drinks)h+='<div class="msg ok">🎉 المشروب التالي مجاني</div><label>آخر 4 أرقام من جوال العميل</label><input id="l4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="rd">استبدال المشروب المجاني</button>';
  else h+='<label>مبلغ الفاتورة (ريال)</label><input id="am" class="num big" inputmode="decimal" autocomplete="off"><p class="pv" id="pv"></p><button class="pri big" id="st">إضافة ختم</button>';
+ var aff=(c.rewards||[]).filter(function(r){return r.points<=c.points});
+ if(aff.length)h+='<details style="margin-top:16px"><summary style="cursor:pointer;font-weight:600">استبدال النقاط بمنتج ('+aff.length+' متاح)</summary><label>المنتج</label><select id="pr">'+aff.map(function(r){return '<option value="'+r.id+'">'+esc(r.name)+' · '+r.points+' نقطة</option>'}).join('')+'</select><label>آخر 4 أرقام من جوال العميل</label><input id="pl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="pd">استبدال بالنقاط</button></details>';
  $('cust').innerHTML=h;$('cust').classList.remove('hide');$('reg').classList.add('hide');
+ if($('pd')){$('pd').onclick=redeemPts;$('pl4').onkeydown=function(e){if(e.key==='Enter')redeemPts()}}
  if($('sn')){$('sn').onclick=saveName;$('nn').onkeydown=function(e){if(e.key==='Enter')saveName()}}
  if($('st')){$('st').onclick=stamp;$('am').onkeydown=function(e){if(e.key==='Enter')stamp()};$('am').oninput=preview;$('am').focus()}
  if($('rd')){$('rd').onclick=redeem;$('l4').onkeydown=function(e){if(e.key==='Enter')redeem()};$('l4').focus()}}
 function preview(){var a=Number(amt($('am').value));$('pv').textContent=!(a>0)?'':a<cur.min_amount?'أقل من '+cur.min_amount+' ريال: لا ختم ولا نقاط':'+'+Math.floor(a*cur.points_per_riyal)+' نقطة وختم واحد'}
-async function saveName(){if(busy||!cur)return;busy=true;try{var c=await post('/api/set-name',{phone:cur.card_code,name:$('nn').value});c.stamped_minutes_ago=cur.stamped_minutes_ago;c.min_amount=cur.min_amount;c.points_per_riyal=cur.points_per_riyal;render(c);msg('تم حفظ الاسم ✔',true)}catch(e){fail(e)}busy=false}
-var OPS={stamp:'ختم',redeem:'مشروب مجاني',register:'تسجيل'};
+async function saveName(){if(busy||!cur)return;busy=true;try{var c=await post('/api/set-name',{phone:cur.card_code,name:$('nn').value});c.rewards=cur.rewards;c.stamped_minutes_ago=cur.stamped_minutes_ago;c.min_amount=cur.min_amount;c.points_per_riyal=cur.points_per_riyal;render(c);msg('تم حفظ الاسم ✔',true)}catch(e){fail(e)}busy=false}
+var OPS={stamp:'ختم',redeem:'مشروب مجاني',register:'تسجيل',points_redeem:'استبدال نقاط'};
+async function redeemPts(){if(busy||!cur)return;var sel=$('pr'),name=sel.options[sel.selectedIndex].text;if(!confirm('استبدال: '+name+'؟'))return;busy=true;
+ try{var r=await post('/api/redeem-points',{phone:cur.card_code,reward_id:sel.value,last4:digits($('pl4').value)});banner(r.card.name+' ✔','تم استبدال '+r.item+' · −'+r.spent+' نقطة · الرصيد '+r.card.points,true);next();msg('');loadRecent()}catch(e){fail(e)}busy=false}
 async function loadRecent(){try{var d=await call('/api/recent');
  $('recent').innerHTML=d.items.length?d.items.map(function(t){
   var time=new Date(t.created_at).toLocaleTimeString('ar-SA',{timeZone:'Asia/Riyadh',hour:'2-digit',minute:'2-digit'});
-  return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);color:var(--ink)'+(t.undone?';text-decoration:line-through;opacity:.5':'')+'"><span>'+esc(time)+' · '+esc(t.customer)+' (…'+esc(t.last4)+') · '+OPS[t.type]+(t.amount?' · '+t.amount+' ريال':'')+'</span>'
-   +(t.undoable?'<button class="pri alt un" data-id="'+t.id+'" data-who="'+esc(t.customer)+'" data-am="'+t.amount+'" style="width:auto;margin:0;padding:6px 12px">تراجع</button>':'')+'</div>'}).join(''):'لا يوجد بعد';
+  return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);color:var(--ink)'+(t.undone?';text-decoration:line-through;opacity:.5':'')+'"><span>'+esc(time)+' · '+esc(t.customer)+' (…'+esc(t.last4)+') · '+OPS[t.type]+(t.amount?' · '+t.amount+' ريال':'')+(t.type==='points_redeem'?' · '+esc(t.note)+' ('+t.points_delta+')':'')+'</span>'
+   +(t.undoable?'<button class="pri alt un" data-id="'+t.id+'" data-who="'+esc(t.customer)+'" data-am="'+t.amount+'" data-t="'+t.type+'" data-note="'+esc(t.note||'')+'" style="width:auto;margin:0;padding:6px 12px">تراجع</button>':'')+'</div>'}).join(''):'لا يوجد بعد';
  document.querySelectorAll('.un').forEach(function(b){b.onclick=function(){undo(b)}})}catch(e){if(e.status===401)boot()}}
-async function undo(b){if(busy||!confirm('التراجع عن ختم '+b.dataset.who+' بمبلغ '+b.dataset.am+' ريال؟'))return;busy=true;hideBanner();
+async function undo(b){if(busy||!confirm(b.dataset.t==='points_redeem'?'التراجع عن استبدال '+b.dataset.note+' للعميل '+b.dataset.who+'؟ ترجع النقاط':'التراجع عن ختم '+b.dataset.who+' بمبلغ '+b.dataset.am+' ريال؟'))return;busy=true;hideBanner();
  try{var r=await post('/api/undo',{id:b.dataset.id});banner('تم التراجع',r.card.name+' · الأختام '+r.card.cups+' / '+r.card.cups_per_reward+' · النقاط '+r.card.points,true);next();msg('')}catch(e){fail(e)}busy=false;loadRecent()}
 function stamped(before,r){if(!r.stamped){msg(r.message);return false}
  banner(r.card.name+' ✔','الأختام '+r.card.cups+' / '+r.card.cups_per_reward+' · +'+(r.card.points-before)+' نقطة'+(r.reward_earned?' · المشروب القادم مجاني 🎉':''),r.reward_earned);next();msg('');loadRecent();return true}
@@ -746,11 +801,13 @@ function adminPage() {
  <div class="box"><h2>آخر النشاطات</h2><div class="scroll"><table id="rec"></table></div></div>
  <div class="box"><h2>الموظفون</h2><div class="scroll"><table id="stf"></table></div>
   <label>اسم موظف جديد</label><input id="sn"><label>الفرع</label><select id="sb"></select><label>الرقم السري (4-8 أرقام)</label><input id="sp" class="num" inputmode="numeric"><button class="pri" id="sa">إضافة موظف</button><div id="smsg" class="msg hide"></div></div>
+ <div class="box"><h2>منتجات استبدال النقاط</h2><div class="scroll"><table id="rw"></table></div>
+  <label>منتج جديد</label><div style="display:flex;gap:6px"><input id="rwn" placeholder="اسم المنتج"><input id="rwp" class="num" inputmode="numeric" placeholder="النقاط" style="max-width:110px"><button class="pri" id="rwa" style="width:auto;margin:0;padding:0 18px">إضافة</button></div><div id="rwm" class="msg hide"></div></div>
  <div class="box"><h2>الإعدادات</h2><div id="set"></div></div>
  <div class="box"><h2>نسخة احتياطية (Excel / CSV)</h2><p style="margin:0"><a href="/api/admin/export?what=customers">تنزيل العملاء</a> · <a href="/api/admin/export?what=transactions">تنزيل السجل</a></p></div>
  <div class="box" style="text-align:center"><h2>QR الطاولة (صفحة البطاقة)</h2><div class="qr" style="width:170px;margin:auto;background:#fff;padding:10px;border:1px solid var(--line);border-radius:10px" id="tq"></div><small class="ltr" id="tu"></small></div>
 </div></div>${QR_LIB}<script>${CUP_JS}
-var LBL={undo:'تراجع',adjust:'تعديل مدير',name:'إضافة اسم',import:'من بونات',register:'تسجيل',stamp:'ختم',visit:'زيارة (بدون كوب)',redeem:'استبدال',redeem_failed:'محاولة استبدال فاشلة'};
+var LBL={undo:'تراجع',adjust:'تعديل مدير',name:'إضافة اسم',import:'من بونات',register:'تسجيل',stamp:'ختم',visit:'زيارة (بدون كوب)',redeem:'استبدال',points_redeem:'استبدال بالنقاط',redeem_failed:'محاولة استبدال فاشلة'};
 function fmt(ms){return new Date(ms).toLocaleString('ar-SA',{timeZone:'Asia/Riyadh',dateStyle:'short',timeStyle:'short'})}
 var SL={min_amount:'الحد الأدنى للفاتورة (ريال)',points_per_riyal:'نقاط لكل ريال',stamp_cooldown_hours:'ساعات بين الأختام (0 = بدون حد)',points_redemption:'قاعدة استبدال النقاط (JSON)',wallet_apple_url:'رابط Apple Wallet',wallet_google_url:'رابط Google Wallet'};
 async function load(){
@@ -765,9 +822,15 @@ async function load(){
  document.querySelectorAll('.tg').forEach(function(a){a.onclick=async function(e){e.preventDefault();await post('/api/admin/staff/toggle',{id:a.dataset.id});load()}});
  $('set').innerHTML=Object.keys(d.settings).map(function(k){return '<label>'+SL[k]+'</label><div style="display:flex;gap:6px"><input class="ltr" data-k="'+k+'" value="'+esc(d.settings[k])+'"><button class="pri sv" style="width:auto;margin:0;padding:0 16px">حفظ</button></div>'}).join('');
  document.querySelectorAll('.sv').forEach(function(btn){btn.onclick=async function(){var i=btn.previousElementSibling;try{await post('/api/admin/settings',{key:i.dataset.k,value:i.value});btn.textContent='✔'}catch(e){btn.textContent='✖';alert(e.message)}setTimeout(function(){btn.textContent='حفظ'},1200)}});
+ loadRewards();
  var u=location.origin+'/card';$('tq').innerHTML=qrSvg(u);$('tu').textContent=u;
 }
 $('br').onchange=load;
+function rmsg(t,ok){var m=$('rwm');m.textContent=t||'';m.className='msg '+(ok?'ok':'err')+(t?'':' hide')}
+async function loadRewards(){try{var d=await call('/api/admin/rewards');
+ $('rw').innerHTML='<tr><th>المنتج</th><th>النقاط</th><th>معروض</th><th></th></tr>'+d.items.map(function(r){return '<tr data-id="'+r.id+'"><td><input class="rn" value="'+esc(r.name)+'"></td><td><input class="rp num" inputmode="numeric" value="'+r.points+'" style="max-width:90px"></td><td><input type="checkbox" class="ra"'+(r.active?' checked':'')+' style="width:auto"></td><td><button class="pri rs" style="width:auto;margin:0;padding:6px 14px">حفظ</button></td></tr>'}).join('');
+ document.querySelectorAll('.rs').forEach(function(b){b.onclick=async function(){var tr=b.closest('tr');try{await post('/api/admin/rewards',{id:tr.dataset.id,name:tr.querySelector('.rn').value,points:Number(tr.querySelector('.rp').value),active:tr.querySelector('.ra').checked});b.textContent='✔';rmsg('')}catch(e){b.textContent='✖';rmsg(e.message)}setTimeout(function(){b.textContent='حفظ'},1200)}})}catch(e){}}
+$('rwa').onclick=async function(){try{await post('/api/admin/rewards',{name:$('rwn').value,points:Number($('rwp').value)});$('rwn').value=$('rwp').value='';rmsg('تمت الإضافة ✔',true);loadRewards()}catch(e){rmsg(e.message)}};
 var editId=null;
 function cmsg(t,ok){var m=$('cmsg');m.textContent=t||'';m.className='msg '+(ok?'ok':'err')+(t?'':' hide')}
 async function findCust(){cmsg('');$('cedit').classList.add('hide');editId=null;

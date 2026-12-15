@@ -66,6 +66,22 @@ CREATE TABLE IF NOT EXISTS voided (
   tx_id INTEGER PRIMARY KEY
 );
 
+-- Products a customer can get with points (copied from the Bonat rewards list). Prices are edited in /admin.
+CREATE TABLE IF NOT EXISTS rewards (
+  id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  name   TEXT NOT NULL UNIQUE,
+  points INTEGER NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1
+);
+INSERT OR IGNORE INTO rewards (name, points) VALUES
+  ('براوني بايتس', 72), ('ميني كوكيز', 72), ('إسبريسو', 88), ('ساندوتش كوكيز', 88),
+  ('قهوة اليوم حار كبير', 100), ('أمريكانو', 100), ('قهوة اليوم بارد كبير', 100),
+  ('فطيرة لاس', 115), ('سبانيش لاتيه', 124), ('كابتشينو', 128), ('لاتيه حار', 128),
+  ('موهيتو ليو', 130), ('آيس تي خوخ', 130), ('موهيتو تيلا', 130), ('تروبيكال لاس', 130), ('موهيتو زينج', 130),
+  ('V60 حار', 150), ('كوكيز فخار صغير', 152), ('V60 آيس', 160), ('موهيتو قهوة', 190),
+  ('كوكيز فخار كبير', 200), ('كيكة العسل', 224), ('بودنج الشوكولاتة', 224), ('حلى الشوكولاتة', 224),
+  ('سان سبستيان', 224), ('تيراميسو', 224), ('تشيز كيك البسبوسة', 232), ('فرنش توست', 280);
+
 -- All business rules live here, so changing a rule never needs a schema change.
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
