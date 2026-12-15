@@ -3,6 +3,7 @@
 // Pages: /card (customer), /c/<code>, /staff (cashier), /admin.
 
 import { WALLET_IMG, WALLET_BUTTON } from './wallet-assets.js';
+import { REWARD_IMG, REWARD_META } from './rewards-assets.js';
 
 const RIYADH_OFFSET = 3 * 3600 * 1000; // UTC+3, no daylight saving
 const NO_NAME = 'عميل'; // placeholder for imported customers without a name
@@ -105,10 +106,15 @@ async function findCustomer(env, q) {
 
 // the products customers can get with points; an empty list (e.g. table not created yet) just hides the section
 const getRewards = (env) =>
-  env.DB.prepare('SELECT id, name, points FROM rewards WHERE active = 1 ORDER BY points, id').all().then((r) => r.results, () => []);
+  env.DB.prepare('SELECT id, name, points FROM rewards WHERE active = 1 ORDER BY points, id').all().then((r) => r.results.map((x) => ({ ...x, img: !!REWARD_IMG[x.id], grp: REWARD_META[x.id]?.[0] || 'other', en: REWARD_META[x.id]?.[1] || '' })), () => []);
 
 // customers see the list only when REWARDS_PUBLIC is 1; before that /card?rewards=test shows it for checking
 const publicRewards = (env, url) => (env.REWARDS_PUBLIC === '1' || url.searchParams.get('rewards') === 'test' ? getRewards(env) : []);
+
+// the product the customer asked for in the last 30 minutes (null when none, expired, hidden or table missing)
+const getRequest = (env, c) =>
+  env.DB.prepare('SELECT r.id, r.name, r.points FROM reward_requests q JOIN rewards r ON r.id = q.reward_id WHERE q.customer_id = ? AND q.created_at > ? AND r.active = 1')
+    .bind(c.id, Date.now() - 1800000).first().then((x) => x || null, () => null);
 
 const cardView = (c, cfg) => ({
   name: c.name, card_code: c.card_code, cups: c.cups, cups_per_reward: cfg.cups, points: c.points,
@@ -255,6 +261,19 @@ async function api(req, env, url, ctx) {
     return json({ ...cardView(row, cfg), name: row.name.split(' ')[0], rewards: await publicRewards(env, url), wallet_apple_url: cfg.raw.wallet_apple_url, wallet_google_url: cfg.raw.wallet_google_url, google_wallet: walletReady(env), wallet_public: env.GOOGLE_WALLET_PUBLIC === '1' });
   }
 
+  // public: the customer taps "request from the cashier"; the cashier sees it and still confirms with the last 4 digits
+  if (path === '/api/public/reward-request' && method === 'POST') {
+    if (env.REWARDS_PUBLIC !== '1' && body.test !== true) return fail('غير متاح الآن', 403);
+    if ((await addHit(env, 'rreq:' + clientIp(req), 600000)) > 100) return fail(TOO_MANY, 429);
+    const c = await findCustomer(env, body.code);
+    if (!c) return fail('لم نجد البطاقة', 404);
+    const r = await env.DB.prepare('SELECT * FROM rewards WHERE id = ? AND active = 1').bind(Number(body.reward_id)).first();
+    if (!r) return fail('المنتج غير متاح', 404);
+    if (c.points < r.points) return fail('النقاط غير كافية', 409);
+    await env.DB.prepare('INSERT OR REPLACE INTO reward_requests (customer_id, reward_id, created_at) VALUES (?,?,?)').bind(c.id, r.id, Date.now()).run();
+    return json({ ok: true });
+  }
+
   if (path === '/api/login' && method === 'POST') {
     const name = String(body.username || '').trim(), pin = String(body.pin || '');
     if (!env.ADMIN_PASSWORD) return fail('ADMIN_PASSWORD غير مضبوط', 500);
@@ -291,7 +310,7 @@ async function api(req, env, url, ctx) {
     if (!c) return fail('غير مسجل', 404);
     const cfg = await getSettings(env);
     const at = await lastStampAt(env, c.id), mins = at && Date.now() - at < UNDO_MS ? Math.max(1, Math.round((Date.now() - at) / 60000)) : null;
-    return json({ ...cardView(c, cfg), phone: maskPhone(c.phone), rewards: await getRewards(env), min_amount: cfg.minAmount, points_per_riyal: cfg.perRiyal, stamped_minutes_ago: mins });
+    return json({ ...cardView(c, cfg), phone: maskPhone(c.phone), rewards: await getRewards(env), requested: await getRequest(env, c), min_amount: cfg.minAmount, points_per_riyal: cfg.perRiyal, stamped_minutes_ago: mins });
   }
 
   if (path === '/api/register' && method === 'POST') {
@@ -382,6 +401,7 @@ async function api(req, env, url, ctx) {
     const up = await env.DB.prepare('UPDATE customers SET points = points - ? WHERE id = ? AND points >= ?').bind(r.points, c.id, r.points).run();
     if (up.meta.changes === 0) return fail('النقاط غير كافية', 409);
     await logTx(env, c, s, 'points_redeem', { points_delta: -r.points, note: r.name }).run();
+    await env.DB.prepare('DELETE FROM reward_requests WHERE customer_id = ?').bind(c.id).run().catch(() => {});
     const fresh = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(c.id).first();
     const cfg = await getSettings(env);
     syncWallet(env, ctx, fresh, cfg, url.origin);
@@ -540,6 +560,8 @@ export default {
     try {
       if (url.pathname.startsWith('/api/')) return await api(req, env, url, ctx);
       if (url.pathname === '/wallet/button.svg') return new Response(WALLET_BUTTON, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' } });
+      const ri = url.pathname.match(/^\/rewards\/(\d+)\.jpg$/);
+      if (ri && REWARD_IMG[ri[1]]) return new Response(Uint8Array.from(atob(REWARD_IMG[ri[1]]), (ch) => ch.charCodeAt(0)), { headers: { 'content-type': 'image/jpeg', 'cache-control': 'public, max-age=604800' } });
       if (url.pathname === '/wallet/logo.png') return pngResponse(WALLET_IMG.logo);
       const hero = url.pathname.match(/^\/wallet\/hero\/([0-5])\.png$/);
       if (hero) return pngResponse(WALLET_IMG.hero[Number(hero[1])]);
@@ -583,6 +605,30 @@ button.pri{width:100%;margin-top:10px;padding:12px;border:0;border-radius:10px;b
 button.pri:disabled{opacity:.5}button.alt{background:var(--copper)}
 .msg{padding:10px;border-radius:10px;margin:10px 0;font-size:.95rem}.msg.ok{background:#e6f4ec;color:var(--ok)}.msg.err{background:#fbe9e7;color:var(--bad)}
 .hide{display:none}
+.goal{margin:0 0 12px}.gt{display:flex;justify-content:space-between;gap:8px;font-size:.92rem;margin-bottom:6px}.gt span{color:var(--copper);font-weight:600;white-space:nowrap}
+.bar{height:10px;border-radius:99px;background:#efe8dc;overflow:hidden}.bar i{display:block;height:100%;background:var(--copper);border-radius:99px;transition:width .6s}
+.rws .tell.sent{background:#e6f4ec;border-color:var(--ok);color:var(--ok)}
+.reqbox{border:2px solid var(--copper);background:#fbf6ef;border-radius:12px;padding:10px;margin:0 0 10px}.reqbox b{color:var(--ink)}
+.rwc{cursor:pointer}
+.rwov{position:fixed;inset:0;z-index:50;background:#232b3dd9;display:flex;align-items:flex-end;justify-content:center}
+.rws{background:#fff;width:100%;max-width:460px;border-radius:22px 22px 0 0;padding:18px 18px 24px;text-align:center;animation:rwup .25s ease-out}
+@keyframes rwup{from{transform:translateY(40px);opacity:0}to{transform:none;opacity:1}}
+.rws img,.rws .ph{width:62%;max-width:240px;aspect-ratio:1;object-fit:cover;border-radius:18px;background:#f3eee6;margin:0 auto 10px;display:block}
+.rws h3{margin:4px 0 0;font-size:1.25rem}.rws small{display:block;color:var(--mut);direction:ltr}
+.rws .pts{font-size:1.6rem;font-weight:700;color:var(--copper);margin:8px 0 2px}
+.rws .after{color:var(--mut);font-size:.9rem}
+.rws .tell{margin:14px 0 4px;padding:12px;border-radius:12px;background:var(--sand);border:1px dashed var(--copper);font-weight:600}
+.rws .need{margin:14px 0 4px;padding:12px;border-radius:12px;background:#f1f1f1;color:var(--mut)}
+.rws button.pri{margin-top:12px}
+.rwn{margin:0 0 10px;color:var(--mut);font-size:.9rem}.rwn b{color:var(--ink)}
+.chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:4px}
+button.rwt{flex:none;border:1px solid var(--line);background:#fff;border-radius:99px;padding:6px 14px;font:inherit;font-size:.85rem;color:var(--ink);cursor:pointer}button.rwt.on{background:var(--teal);color:#fff;border-color:var(--teal)}
+.rwg{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.rwc{border:1px solid var(--line);border-radius:14px;padding:8px;text-align:center;background:#fff;opacity:.6;display:flex;flex-direction:column;gap:2px}
+.rwc.ok{opacity:1;border-color:var(--copper);box-shadow:0 2px 10px #a5867033}
+.rwc img,.rwc .ph{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;background:#f3eee6}
+.rwc b{font-size:.92rem;margin-top:4px}.rwc small{color:var(--mut);font-size:.74rem;direction:ltr}
+.rwc .pt{font-weight:700;color:var(--copper)}.rwc em{font-style:normal;font-size:.76rem;color:var(--ok)}.rwc em.lk{color:var(--mut)}
 .card{--bg:#3d4864;--fg:#f8f4ec;--mo:#a58670;background:var(--bg);color:var(--fg);border-radius:20px;padding:16px 18px;box-shadow:0 8px 24px #3d486433;transition:background .6s,color .6s}
 .card.done{--bg:#f8f4ec;--fg:#3d4864;border:1px solid var(--mo)}
 .card .hd{display:flex;align-items:center;justify-content:space-between}.card .hd svg{width:60px;height:40px}.card .hd small{color:var(--mo)}
@@ -644,6 +690,40 @@ function v60(f,done,total){
  if(!done)s+='<circle class="drop" cx="84" cy="88" r="2.8" fill="#a58670"/><circle class="drop d2" cx="84" cy="88" r="2.8" fill="#a58670"/>';
  else s+='<g fill="none" stroke="#a58670" stroke-width="2" stroke-linecap="round"><path class="steam" d="M70 10q-5-5 0-10t0-9"/><path class="steam s2" d="M84 10q-5-5 0-10t0-9"/><path class="steam s3" d="M98 10q-5-5 0-10t0-9"/></g>';
  return s+'</svg>'}
+var GRP=[['all','الكل'],['hot','ساخنة'],['cold','باردة'],['fresh','منعشة'],['dessert','حلويات وفطائر']];
+function rewardsHtml(c,g){var rw=c.rewards||[];if(!rw.length)return '';g=g||'all';
+ function tile(r){var ok=c.points>=r.points;
+  return '<div class="rwc'+(ok?' ok':'')+'" data-id="'+r.id+'">'+(r.img?'<img loading="lazy" alt="" src="/rewards/'+r.id+'.jpg">':'<div class="ph"></div>')+'<b>'+esc(r.name)+'</b>'+(r.en?'<small>'+esc(r.en)+'</small>':'')+'<span class="pt">'+r.points+' نقطة</span>'+(ok?'<em>متاح لك ✔</em>':'<em class="lk">باقي '+(r.points-c.points)+' نقطة</em>')+'</div>'}
+ var aff=rw.filter(function(r){return r.points<=c.points}),nxt=rw.filter(function(r){return r.points>c.points})[0]||null;
+ var h='<div class="box"><h2>هدايا لاس 🎁</h2><p class="rwn">رصيدك <b>'+c.points+'</b> نقطة<br>٥ أكواب = مشروب مجاني · النقاط = هدايا</p>';
+ if(nxt){var pc=Math.min(100,Math.round(c.points/nxt.points*100));h+='<div class="goal"><div class="gt"><span style="color:var(--ink);font-weight:400">هديتك القادمة: <b>'+esc(nxt.name)+'</b></span><span>باقي '+(nxt.points-c.points)+' نقطة</span></div><div class="bar"><i style="width:'+pc+'%"></i></div></div>'}
+ else h+='<div class="goal"><div class="gt"><b>اختر أي هدية تحبها 🎉</b></div></div>';
+ if(!c.showAll){
+  var feat=aff.slice(-2).reverse();if(nxt)feat.push(nxt);
+  for(var i=0;i<rw.length&&feat.length<3;i++){if(feat.indexOf(rw[i])<0&&(!nxt||rw[i].points>nxt.points||!aff.length))feat.push(rw[i])}
+  h+='<div class="rwg">'+feat.map(tile).join('')+'</div><button type="button" class="pri alt" id="rwall">عرض كل الهدايا ('+rw.length+')</button>'}
+ else{
+  h+='<div class="chips">'+GRP.map(function(x){return '<button type="button" class="rwt'+(x[0]===g?' on':'')+'" data-g="'+x[0]+'">'+x[1]+'</button>'}).join('')+'</div><div class="rwg">'
+   +rw.filter(function(r){return g==='all'||r.grp===g}).map(tile).join('')+'</div><button type="button" class="pri" id="rwless">إخفاء القائمة</button>'}
+ return h+'</div>'}
+function paintRw(c){$('rwbox').innerHTML=rewardsHtml(c,c.group);bindRw(c)}
+function bindRw(c){
+ document.querySelectorAll('.rwt').forEach(function(b){b.onclick=function(){c.group=b.dataset.g;paintRw(c)}});
+ if($('rwall'))$('rwall').onclick=function(){c.showAll=true;paintRw(c)};
+ if($('rwless'))$('rwless').onclick=function(){c.showAll=false;paintRw(c);$('rwbox').scrollIntoView({behavior:'smooth'})};
+ document.querySelectorAll('.rwc').forEach(function(t){t.onclick=function(){openReward(c,Number(t.dataset.id))}})}
+function openReward(c,id){var r=(c.rewards||[]).filter(function(x){return x.id===id})[0];if(!r)return;var ok=c.points>=r.points;
+ var o=document.createElement('div');o.className='rwov';o.id='rwov';
+ o.innerHTML='<div class="rws" role="dialog">'+(r.img?'<img alt="" src="/rewards/'+r.id+'.jpg">':'<div class="ph"></div>')+'<h3>'+esc(r.name)+'</h3>'+(r.en?'<small>'+esc(r.en)+'</small>':'')+'<div class="pts">'+r.points+' نقطة</div>'
+  +(ok?'<div class="after">رصيدك بعد الاستبدال: '+(c.points-r.points)+' نقطة</div><div class="tell" id="rwtell">اضغط «اطلبه من الكاشير» وسيظهر طلبك عنده، ثم اذكر له آخر 4 أرقام من جوالك</div><button type="button" class="pri alt" id="rwreq">اطلبه من الكاشير</button>'
+      :'<div class="need">باقي لك '+(r.points-c.points)+' نقطة للحصول عليه<br>رصيدك الآن '+c.points+' نقطة</div>')
+  +'<button type="button" class="pri" id="rwx">إغلاق</button></div>';
+ document.body.appendChild(o);
+ function close(){var e=$('rwov');if(e)e.parentNode.removeChild(e)}
+ $('rwx').onclick=close;o.onclick=function(e){if(e.target===o)close()};
+ if($('rwreq'))$('rwreq').onclick=async function(){var b=this;b.disabled=true;
+  try{await post('/api/public/reward-request',{code:c.card_code,reward_id:r.id,test:/[?&]rewards=test/.test(location.search)});$('rwtell').innerHTML='تم إرسال طلبك ✔<br>اذهب للكاشير وجهّز آخر 4 أرقام من جوالك';$('rwtell').className='tell sent';b.style.display='none'}
+  catch(e){$('rwtell').textContent=e.message;b.disabled=false}}}
 function remember(v){try{if(v)localStorage.setItem('las_card',v);else localStorage.removeItem('las_card')}catch(e){}}
 function recall(){try{return localStorage.getItem('las_card')}catch(e){return null}}
 function leftText(n){return 'باقي لك '+(n===1?'كوب واحد':n===2?'كوبين':n+' أكواب')+' للحصول على مشروب مجاني'}
@@ -657,15 +737,14 @@ function show(c){
  +'<div class="row"><div><div class="lbl">الاسم</div><div class="nm">'+esc(c.name)+'</div><div class="lbl" style="margin-top:6px">النقاط <b style="color:var(--fg);font-size:1.1rem">'+c.points+'</b></div></div>'
  +'<div class="qr">'+qrSvg(c.card_code)+'<small>'+esc(c.card_code)+'</small></div></div></div>';
  setTimeout(function(){var l=document.querySelector('.v60 .lvl');if(l)l.style.transform='translateY('+((1-f)*86)+'px)'},150);
- var rw=c.rewards||[],rh='';
- if(rw.length){rh='<div class="box" style="margin-top:12px"><h2>استبدل نقاطك</h2><p style="margin:0 0 8px;color:var(--mut)">رصيدك <b style="color:var(--ink)">'+c.points+'</b> نقطة. اطلب المنتج من الكاشير، وسيطلب منك آخر 4 أرقام من جوالك.</p>'
-  +rw.map(function(r){var ok=c.points>=r.points;return '<div style="display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line)'+(ok?'':';opacity:.5')+'"><span>'+esc(r.name)+'</span><b style="white-space:nowrap;color:'+(ok?'var(--copper)':'inherit')+'">'+r.points+' نقطة'+(ok?' ✔':'')+'</b></div>'}).join('')+'</div>'}
+ var rh='<div id="rwbox">'+rewardsHtml(c,'all')+'</div>';
  var w='';if(c.wallet_apple_url)w+='<a class="pri" style="display:block;text-align:center;text-decoration:none;margin-top:10px;padding:12px;border-radius:10px;background:#000;color:#fff" href="'+esc(c.wallet_apple_url)+'">إضافة إلى Apple Wallet</a>';
  // until Google approves publishing, only the test link /card?wallet=test shows the button
  var gurl=c.google_wallet&&(c.wallet_public||/[?&]wallet=test/.test(location.search))?'/wallet/google/'+c.card_code:c.wallet_google_url;
  if(gurl)w+='<a style="display:block;text-align:center;margin-top:14px;padding:8px" href="'+esc(gurl)+'"><img src="/wallet/button.svg" width="312" height="50" alt="إضافة إلى محفظة Google" style="max-width:100%;height:auto"></a>';
  $('out').innerHTML=h+w+rh+'<p style="text-align:center"><a href="/card" id="other">بحث برقم آخر</a></p>';
  $('other').onclick=function(){remember(null)};
+ bindRw(c);
 }
 async function find(q){try{show(await call('/api/public/card?'+q+(/[?&]rewards=test/.test(location.search)?'&rewards=test':'')))}catch(e){
  if(e.status===404&&q.indexOf('phone=')===0){$('lookup').classList.add('hide');$('reg').classList.remove('hide');$('nm').focus();return}
@@ -714,18 +793,22 @@ function render(c){cur=c;
  var h='<div class="who"><b>'+esc(c.name)+'</b><span class="tag ltr">'+esc(c.phone)+'</span></div><div class="cups">'+cupsHtml(c.cups,c.cups_per_reward)+'</div>'
  +'<p style="margin:0 0 8px">الأختام <b>'+c.cups+' / '+c.cups_per_reward+'</b> · النقاط <b>'+c.points+'</b></p>';
  if(c.name==='عميل')h+='<div class="msg err">العميل بدون اسم، اسأله عن اسمه</div><input id="nn" placeholder="اسم العميل" autocomplete="off"><button class="pri alt" id="sn">حفظ الاسم</button>';
+ if(c.requested&&c.points>=c.requested.points)h+='<div class="reqbox">🎁 العميل طلب: <b>'+esc(c.requested.name)+'</b> · '+c.requested.points+' نقطة<label>آخر 4 أرقام من جوال العميل</label><input id="rl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="rq">تأكيد الاستبدال</button></div>';
  if(c.free_drinks)h+='<div class="msg ok">🎉 المشروب التالي مجاني</div><label>آخر 4 أرقام من جوال العميل</label><input id="l4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="rd">استبدال المشروب المجاني</button>';
  else h+='<label>مبلغ الفاتورة (ريال)</label><input id="am" class="num big" inputmode="decimal" autocomplete="off"><p class="pv" id="pv"></p><button class="pri big" id="st">إضافة ختم</button>';
  var aff=(c.rewards||[]).filter(function(r){return r.points<=c.points});
  if(aff.length)h+='<details style="margin-top:16px"><summary style="cursor:pointer;font-weight:600">استبدال النقاط بمنتج ('+aff.length+' متاح)</summary><label>المنتج</label><select id="pr">'+aff.map(function(r){return '<option value="'+r.id+'">'+esc(r.name)+' · '+r.points+' نقطة</option>'}).join('')+'</select><label>آخر 4 أرقام من جوال العميل</label><input id="pl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="pd">استبدال بالنقاط</button></details>';
  $('cust').innerHTML=h;$('cust').classList.remove('hide');$('reg').classList.add('hide');
+ if($('rq')){$('rq').onclick=redeemReq;$('rl4').onkeydown=function(e){if(e.key==='Enter')redeemReq()}}
  if($('pd')){$('pd').onclick=redeemPts;$('pl4').onkeydown=function(e){if(e.key==='Enter')redeemPts()}}
  if($('sn')){$('sn').onclick=saveName;$('nn').onkeydown=function(e){if(e.key==='Enter')saveName()}}
  if($('st')){$('st').onclick=stamp;$('am').onkeydown=function(e){if(e.key==='Enter')stamp()};$('am').oninput=preview;$('am').focus()}
  if($('rd')){$('rd').onclick=redeem;$('l4').onkeydown=function(e){if(e.key==='Enter')redeem()};$('l4').focus()}}
 function preview(){var a=Number(amt($('am').value));$('pv').textContent=!(a>0)?'':a<cur.min_amount?'أقل من '+cur.min_amount+' ريال: لا ختم ولا نقاط':'+'+Math.floor(a*cur.points_per_riyal)+' نقطة وختم واحد'}
-async function saveName(){if(busy||!cur)return;busy=true;try{var c=await post('/api/set-name',{phone:cur.card_code,name:$('nn').value});c.rewards=cur.rewards;c.stamped_minutes_ago=cur.stamped_minutes_ago;c.min_amount=cur.min_amount;c.points_per_riyal=cur.points_per_riyal;render(c);msg('تم حفظ الاسم ✔',true)}catch(e){fail(e)}busy=false}
+async function saveName(){if(busy||!cur)return;busy=true;try{var c=await post('/api/set-name',{phone:cur.card_code,name:$('nn').value});c.rewards=cur.rewards;c.requested=cur.requested;c.stamped_minutes_ago=cur.stamped_minutes_ago;c.min_amount=cur.min_amount;c.points_per_riyal=cur.points_per_riyal;render(c);msg('تم حفظ الاسم ✔',true)}catch(e){fail(e)}busy=false}
 var OPS={stamp:'ختم',redeem:'مشروب مجاني',register:'تسجيل',points_redeem:'استبدال نقاط'};
+async function redeemReq(){if(busy||!cur||!cur.requested)return;busy=true;
+ try{var r=await post('/api/redeem-points',{phone:cur.card_code,reward_id:cur.requested.id,last4:digits($('rl4').value)});banner(r.card.name+' ✔','تم استبدال '+r.item+' · −'+r.spent+' نقطة · الرصيد '+r.card.points,true);next();msg('');loadRecent()}catch(e){fail(e)}busy=false}
 async function redeemPts(){if(busy||!cur)return;var sel=$('pr'),name=sel.options[sel.selectedIndex].text;if(!confirm('استبدال: '+name+'؟'))return;busy=true;
  try{var r=await post('/api/redeem-points',{phone:cur.card_code,reward_id:sel.value,last4:digits($('pl4').value)});banner(r.card.name+' ✔','تم استبدال '+r.item+' · −'+r.spent+' نقطة · الرصيد '+r.card.points,true);next();msg('');loadRecent()}catch(e){fail(e)}busy=false}
 async function loadRecent(){try{var d=await call('/api/recent');

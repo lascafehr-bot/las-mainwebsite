@@ -82,6 +82,13 @@ INSERT OR IGNORE INTO rewards (name, points) VALUES
   ('كوكيز فخار كبير', 200), ('كيكة العسل', 224), ('بودنج الشوكولاتة', 224), ('حلى الشوكولاتة', 224),
   ('سان سبستيان', 224), ('تيراميسو', 224), ('تشيز كيك البسبوسة', 232), ('فرنش توست', 280);
 
+-- What a customer tapped "request from the cashier" on: one pending request per customer, valid 30 minutes.
+CREATE TABLE IF NOT EXISTS reward_requests (
+  customer_id INTEGER PRIMARY KEY,
+  reward_id   INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+
 -- All business rules live here, so changing a rule never needs a schema change.
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
