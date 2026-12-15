@@ -7,7 +7,7 @@ compatibility_date = "2025-01-01"
 GOOGLE_WALLET_ISSUER_ID = "3388000000023253665"
 # "1" shows the Google Wallet button to all customers (otherwise only on /card?wallet=test)
 GOOGLE_WALLET_PUBLIC = "1"
-REWARDS_PUBLIC = "0"
+REWARDS_PUBLIC = "1"
 # Secrets (set per project): ADMIN_PASSWORD, and later GOOGLE_SERVICE_ACCOUNT.
 
 [[d1_databases]]
