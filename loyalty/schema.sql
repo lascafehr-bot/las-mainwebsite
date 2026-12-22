@@ -86,8 +86,10 @@ INSERT OR IGNORE INTO rewards (name, points) VALUES
 CREATE TABLE IF NOT EXISTS reward_requests (
   customer_id INTEGER PRIMARY KEY,
   reward_id   INTEGER NOT NULL,
-  created_at  INTEGER NOT NULL
+  created_at  INTEGER NOT NULL,
+  token       TEXT
 );
+-- (already-created table: ALTER TABLE reward_requests ADD COLUMN token TEXT;)
 
 -- All business rules live here, so changing a rule never needs a schema change.
 CREATE TABLE IF NOT EXISTS settings (

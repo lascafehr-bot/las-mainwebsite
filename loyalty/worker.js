@@ -82,6 +82,13 @@ function newCardCode() {
   const b = crypto.getRandomValues(new Uint8Array(8));
   return 'LAS-' + [...b].map((x) => A[x % A.length]).join('');
 }
+// one-time code for a gift request: shown as a QR on the customer's phone, scanned by the cashier instead of typing digits
+function newRequestToken() {
+  const A = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  const b = crypto.getRandomValues(new Uint8Array(12));
+  return 'LASR-' + [...b].map((x) => A[x % A.length]).join('');
+}
+const REQ_TTL = 1800000;
 const dayStart = (now) => Math.floor((now + RIYADH_OFFSET) / 86400000) * 86400000 - RIYADH_OFFSET;
 
 async function getSettings(env) {
@@ -222,9 +229,9 @@ function csv(rows, cols) {
 const UNDO_MS = 5 * 60000;
 const LIVE = 't.id NOT IN (SELECT tx_id FROM voided)'; // log rows that still count
 const lastStampAt = async (env, id) =>
-  (await env.DB.prepare("SELECT MAX(t.created_at) AS at FROM transactions t WHERE t.customer_id = ? AND t.type = 'stamp' AND " + LIVE).bind(id).first()).at;
+  (await env.DB.prepare("SELECT MAX(t.created_at) AS at FROM transactions t WHERE t.customer_id = ? AND t.type IN ('stamp','visit') AND " + LIVE).bind(id).first()).at;
 // A stamp can be undone only if nothing later changed this customer's cups or points.
-const NO_LATER = "NOT EXISTS (SELECT 1 FROM transactions x WHERE x.customer_id = t.customer_id AND x.id > t.id AND x.type IN ('stamp','redeem','adjust','points_redeem') AND x.id NOT IN (SELECT tx_id FROM voided))";
+const NO_LATER = "NOT EXISTS (SELECT 1 FROM transactions x WHERE x.customer_id = t.customer_id AND x.id > t.id AND x.type IN ('stamp','visit','redeem','adjust','points_redeem') AND x.id NOT IN (SELECT tx_id FROM voided))";
 
 // ---------- API ----------
 async function api(req, env, url, ctx) {
@@ -270,8 +277,9 @@ async function api(req, env, url, ctx) {
     const r = await env.DB.prepare('SELECT * FROM rewards WHERE id = ? AND active = 1').bind(Number(body.reward_id)).first();
     if (!r) return fail('المنتج غير متاح', 404);
     if (c.points < r.points) return fail('النقاط غير كافية', 409);
-    await env.DB.prepare('INSERT OR REPLACE INTO reward_requests (customer_id, reward_id, created_at) VALUES (?,?,?)').bind(c.id, r.id, Date.now()).run();
-    return json({ ok: true });
+    const token = newRequestToken();
+    await env.DB.prepare('INSERT OR REPLACE INTO reward_requests (customer_id, reward_id, created_at, token) VALUES (?,?,?,?)').bind(c.id, r.id, Date.now(), token).run();
+    return json({ ok: true, token });
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -306,11 +314,19 @@ async function api(req, env, url, ctx) {
   // ---- cashier ----
   const needCashier = () => (s.role === 'cashier' ? null : fail('هذا الإجراء للكاشير فقط', 403));
   if (path === '/api/customer' && method === 'GET') {
-    const c = await findCustomer(env, url.searchParams.get('q'));
+    const rt = String(url.searchParams.get('rt') || '').toUpperCase();
+    let c, qrToken = null;
+    if (rt) {
+      // the customer showed a gift QR: find the customer through the one-time code (valid 30 minutes)
+      const q = await env.DB.prepare('SELECT customer_id FROM reward_requests WHERE token = ? AND created_at > ?').bind(rt, Date.now() - REQ_TTL).first().catch(() => null);
+      if (!q) return fail('الكود منتهي أو غير صحيح، اطلب من العميل فتح المنتج من جديد', 404);
+      c = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(q.customer_id).first();
+      qrToken = rt;
+    } else c = await findCustomer(env, url.searchParams.get('q'));
     if (!c) return fail('غير مسجل', 404);
     const cfg = await getSettings(env);
     const at = await lastStampAt(env, c.id), mins = at && Date.now() - at < UNDO_MS ? Math.max(1, Math.round((Date.now() - at) / 60000)) : null;
-    return json({ ...cardView(c, cfg), phone: maskPhone(c.phone), rewards: await getRewards(env), requested: await getRequest(env, c), min_amount: cfg.minAmount, points_per_riyal: cfg.perRiyal, stamped_minutes_ago: mins });
+    return json({ ...cardView(c, cfg), phone: maskPhone(c.phone), rewards: await getRewards(env), requested: await getRequest(env, c), qr_token: qrToken, min_amount: cfg.minAmount, points_per_riyal: cfg.perRiyal, stamped_minutes_ago: mins });
   }
 
   if (path === '/api/register' && method === 'POST') {
@@ -350,7 +366,21 @@ async function api(req, env, url, ctx) {
       // under the minimum nothing is recorded: no cup, no points, no log
       return json({ ok: true, stamped: false, message: 'المبلغ أقل من ' + cfg.minAmount + ' ريال، لا يُضاف ختم ولا نقاط', card: cardView(c, cfg) });
     }
-    if (c.cups >= cfg.cups) return fail('البطاقة مكتملة، يجب استبدال المشروب المجاني أولاً', 409);
+    if (c.cups >= cfg.cups) {
+      // the customer chose to keep the free drink for later: this bill earns points only (no extra cup), the free drink stays available
+      const at = Date.now(), pts = Math.floor(amount * cfg.perRiyal);
+      const upv = await env.DB.prepare('UPDATE customers SET points = points + ?, last_stamp_at = ? WHERE id = ? AND cups >= ? AND (last_stamp_at IS NULL OR last_stamp_at <= ?)')
+        .bind(pts, at, c.id, cfg.cups, at - cfg.cooldownMs).run();
+      if (upv.meta.changes === 0) {
+        if (!cfg.cooldownMs) return fail('البطاقة تغيّرت، أعد البحث عن العميل', 409);
+        const w = Math.max(1, Math.ceil((c.last_stamp_at + cfg.cooldownMs - at) / 60000));
+        return fail('تم إضافة ختم لهذا العميل مؤخرًا. المتبقي ' + w + ' دقيقة', 429, { wait_minutes: w });
+      }
+      await logTx(env, c, s, 'visit', { amount, cups_after: c.cups, points_delta: pts, note: 'نقاط فقط: البطاقة مكتملة والمشروب المجاني ما زال متاحًا' }).run();
+      const f2 = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(c.id).first();
+      syncWallet(env, ctx, f2, cfg, url.origin);
+      return json({ ok: true, stamped: true, points_only: true, reward_earned: true, card: cardView(f2, cfg) });
+    }
     // Atomic: the WHERE clause enforces both the 3-hour window and the cup cap, even with two cashiers at once.
     const now = Date.now();
     const earned = Math.floor(amount * cfg.perRiyal); // whole points only
@@ -394,13 +424,16 @@ async function api(req, env, url, ctx) {
     const r = await env.DB.prepare('SELECT * FROM rewards WHERE id = ? AND active = 1').bind(Number(body.reward_id)).first();
     if (!r) return fail('المنتج غير متاح', 404);
     if (c.points < r.points) return fail('النقاط غير كافية: المطلوب ' + r.points + ' والرصيد ' + c.points, 409);
-    if (String(body.last4 || '') !== c.phone.slice(-4)) {
+    const tok = String(body.token || '').toUpperCase();
+    const viaQr = tok && await env.DB.prepare('SELECT 1 FROM reward_requests WHERE customer_id = ? AND reward_id = ? AND token = ? AND created_at > ?').bind(c.id, r.id, tok, Date.now() - REQ_TTL).first().catch(() => null);
+    if (tok && !viaQr) return fail('الكود منتهي أو غير صحيح', 403);
+    if (!viaQr && String(body.last4 || '') !== c.phone.slice(-4)) {
       await logTx(env, c, s, 'redeem_failed', { note: 'آخر 4 أرقام غير صحيحة (استبدال نقاط)' }).run();
       return fail('آخر 4 أرقام من الجوال غير صحيحة', 403);
     }
     const up = await env.DB.prepare('UPDATE customers SET points = points - ? WHERE id = ? AND points >= ?').bind(r.points, c.id, r.points).run();
     if (up.meta.changes === 0) return fail('النقاط غير كافية', 409);
-    await logTx(env, c, s, 'points_redeem', { points_delta: -r.points, note: r.name }).run();
+    await logTx(env, c, s, 'points_redeem', { points_delta: -r.points, note: r.name + (viaQr ? ' (بالكود)' : '') }).run();
     await env.DB.prepare('DELETE FROM reward_requests WHERE customer_id = ?').bind(c.id).run().catch(() => {});
     const fresh = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(c.id).first();
     const cfg = await getSettings(env);
@@ -413,8 +446,8 @@ async function api(req, env, url, ctx) {
     const deny = needCashier(); if (deny) return deny;
     const { results } = await env.DB.prepare(
       "SELECT t.id, t.type, t.amount, t.points_delta, t.note, t.created_at, c.name AS customer, substr(c.phone, -4) AS last4, " +
-      "(t.type IN ('stamp','points_redeem') AND t.created_at > ?2 AND " + LIVE + " AND " + NO_LATER + ") AS undoable, (t.id IN (SELECT tx_id FROM voided)) AS undone " +
-      "FROM transactions t JOIN customers c ON c.id = t.customer_id WHERE t.staff_id = ?1 AND t.type IN ('stamp','redeem','register','points_redeem') AND t.created_at >= ?3 ORDER BY t.id DESC LIMIT 5"
+      "(t.type IN ('stamp','visit','points_redeem') AND t.created_at > ?2 AND " + LIVE + " AND " + NO_LATER + ") AS undoable, (t.id IN (SELECT tx_id FROM voided)) AS undone " +
+      "FROM transactions t JOIN customers c ON c.id = t.customer_id WHERE t.staff_id = ?1 AND t.type IN ('stamp','visit','redeem','register','points_redeem') AND t.created_at >= ?3 ORDER BY t.id DESC LIMIT 5"
     ).bind(s.id, Date.now() - UNDO_MS, dayStart(Date.now())).all();
     return json({ items: results });
   }
@@ -422,17 +455,18 @@ async function api(req, env, url, ctx) {
   if (path === '/api/undo' && method === 'POST') {
     const deny = needCashier(); if (deny) return deny;
     const id = Number(body.id);
-    const t = await env.DB.prepare("SELECT t.* FROM transactions t WHERE t.id = ? AND t.type IN ('stamp','points_redeem') AND t.staff_id = ? AND t.created_at > ? AND " + LIVE + " AND " + NO_LATER).bind(id, s.id, Date.now() - UNDO_MS).first();
+    const t = await env.DB.prepare("SELECT t.* FROM transactions t WHERE t.id = ? AND t.type IN ('stamp','visit','points_redeem') AND t.staff_id = ? AND t.created_at > ? AND " + LIVE + " AND " + NO_LATER).bind(id, s.id, Date.now() - UNDO_MS).first();
     if (!t) return fail('لا يمكن التراجع: مضى أكثر من 5 دقائق أو تغيرت البطاقة بعده. اطلب من المدير', 409);
     // the primary key makes a second undo of the same operation impossible
     const v = await env.DB.prepare('INSERT OR IGNORE INTO voided (tx_id) VALUES (?)').bind(id).run();
     if (v.meta.changes === 0) return fail('تم التراجع مسبقًا', 409);
     if (t.type === 'points_redeem') await env.DB.prepare('UPDATE customers SET points = points - ? WHERE id = ?').bind(t.points_delta, t.customer_id).run(); // delta is negative: points come back
+    else if (t.type === 'visit') await env.DB.prepare('UPDATE customers SET points = MAX(points - ?, 0) WHERE id = ?').bind(t.points_delta, t.customer_id).run(); // points-only bill on a full card: cups untouched
     else await env.DB.prepare('UPDATE customers SET cups = MAX(cups - 1, 0), points = MAX(points - ?, 0), last_stamp_at = ? WHERE id = ?')
       .bind(t.points_delta, await lastStampAt(env, t.customer_id), t.customer_id).run();
     const c = await env.DB.prepare('SELECT * FROM customers WHERE id = ?').bind(t.customer_id).first();
     const cfg = await getSettings(env);
-    await logTx(env, c, s, 'undo', { amount: t.amount, points_delta: -t.points_delta, note: 'تراجع عن ' + (t.type === 'points_redeem' ? 'استبدال نقاط (' + t.note + ')' : 'ختم') + ' رقم ' + id }).run();
+    await logTx(env, c, s, 'undo', { amount: t.amount, points_delta: -t.points_delta, note: 'تراجع عن ' + (t.type === 'points_redeem' ? 'استبدال نقاط (' + t.note + ')' : t.type === 'visit' ? 'نقاط فقط' : 'ختم') + ' رقم ' + id }).run();
     syncWallet(env, ctx, c, cfg, url.origin);
     return json({ ok: true, card: cardView(c, cfg) });
   }
@@ -607,6 +641,7 @@ button.pri:disabled{opacity:.5}button.alt{background:var(--copper)}
 .hide{display:none}
 .goal{margin:0 0 12px}.gt{display:flex;justify-content:space-between;gap:8px;font-size:.92rem;margin-bottom:6px}.gt span{color:var(--copper);font-weight:600;white-space:nowrap}
 .bar{height:10px;border-radius:99px;background:#efe8dc;overflow:hidden}.bar i{display:block;height:100%;background:var(--copper);border-radius:99px;transition:width .6s}
+.rws .rwqr{width:190px;margin:10px auto 6px;background:#fff;padding:8px;border-radius:10px}.rws .rwqr svg{width:100%;height:auto;display:block}.rws .tell small{display:block;font-weight:400;font-size:12px;opacity:.8}
 .rws .tell.sent{background:#e6f4ec;border-color:var(--ok);color:var(--ok)}
 .reqbox{border:2px solid var(--copper);background:#fbf6ef;border-radius:12px;padding:10px;margin:0 0 10px}.reqbox b{color:var(--ink)}
 .rwc{cursor:pointer}
@@ -715,14 +750,14 @@ function bindRw(c){
 function openReward(c,id){var r=(c.rewards||[]).filter(function(x){return x.id===id})[0];if(!r)return;var ok=c.points>=r.points;
  var o=document.createElement('div');o.className='rwov';o.id='rwov';
  o.innerHTML='<div class="rws" role="dialog">'+(r.img?'<img alt="" src="/rewards/'+r.id+'.jpg">':'<div class="ph"></div>')+'<h3>'+esc(r.name)+'</h3>'+(r.en?'<small>'+esc(r.en)+'</small>':'')+'<div class="pts">'+r.points+' نقطة</div>'
-  +(ok?'<div class="after">رصيدك بعد الاستبدال: '+(c.points-r.points)+' نقطة</div><div class="tell" id="rwtell">اضغط «اطلبه من الكاشير» وسيظهر طلبك عنده، ثم اذكر له آخر 4 أرقام من جوالك</div><button type="button" class="pri alt" id="rwreq">اطلبه من الكاشير</button>'
+  +(ok?'<div class="after">رصيدك بعد الاستبدال: '+(c.points-r.points)+' نقطة</div><div class="tell" id="rwtell">اضغط «اطلبه من الكاشير» وسيظهر لك كود QR، أعطه للكاشير ليمسحه</div><button type="button" class="pri alt" id="rwreq">اطلبه من الكاشير</button>'
       :'<div class="need">باقي لك '+(r.points-c.points)+' نقطة للحصول عليه<br>رصيدك الآن '+c.points+' نقطة</div>')
   +'<button type="button" class="pri" id="rwx">إغلاق</button></div>';
  document.body.appendChild(o);
  function close(){var e=$('rwov');if(e)e.parentNode.removeChild(e)}
  $('rwx').onclick=close;o.onclick=function(e){if(e.target===o)close()};
  if($('rwreq'))$('rwreq').onclick=async function(){var b=this;b.disabled=true;
-  try{await post('/api/public/reward-request',{code:c.card_code,reward_id:r.id,test:/[?&]rewards=test/.test(location.search)});$('rwtell').innerHTML='تم إرسال طلبك ✔<br>اذهب للكاشير وجهّز آخر 4 أرقام من جوالك';$('rwtell').className='tell sent';b.style.display='none'}
+  try{var rr=await post('/api/public/reward-request',{code:c.card_code,reward_id:r.id,test:/[?&]rewards=test/.test(location.search)});$('rwtell').innerHTML='تم إرسال طلبك ✔<br>أعطِ الكاشير هذا الكود ليمسحه<div class="rwqr">'+qrSvg(rr.token)+'</div><small>صالح لمدة 30 دقيقة · أو اذكر له آخر 4 أرقام من جوالك</small>';$('rwtell').className='tell sent';b.style.display='none'}
   catch(e){$('rwtell').textContent=e.message;b.disabled=false}}}
 function remember(v){try{if(v)localStorage.setItem('las_card',v);else localStorage.removeItem('las_card')}catch(e){}}
 function recall(){try{return localStorage.getItem('las_card')}catch(e){return null}}
@@ -789,37 +824,42 @@ async function lookup(){var s=digits($('q').value);if(!s)return;var my=++seq;cle
  try{var c=await call('/api/customer?q='+encodeURIComponent(s));if(my===seq)render(c)}
  catch(e){if(my!==seq)return;if(e.status!==404)fail(e);else if(/^las-/i.test(s))msg('رمز البطاقة غير معروف');else if(complete(s)){newPhone=s;$('rn').value='';$('ra').value='';$('reg').classList.remove('hide');$('rn').focus()}else msg('رقم الجوال غير صحيح')}
  finally{if(my===seq)pending=false}}
+async function scanReq(t){var my=++seq;clearPanels();pending=true;
+ try{var c=await call('/api/customer?rt='+encodeURIComponent(t));if(my===seq){$('q').value='';render(c);if(!c.requested||c.points<c.requested.points)msg('الطلب لم يعد صالحًا أو النقاط غير كافية')}}
+ catch(e){if(my===seq)msg(e.message)}
+ finally{if(my===seq)pending=false}}
 function render(c){cur=c;
  var h='<div class="who"><b>'+esc(c.name)+'</b><span class="tag ltr">'+esc(c.phone)+'</span></div><div class="cups">'+cupsHtml(c.cups,c.cups_per_reward)+'</div>'
  +'<p style="margin:0 0 8px">الأختام <b>'+c.cups+' / '+c.cups_per_reward+'</b> · النقاط <b>'+c.points+'</b></p>';
  if(c.name==='عميل')h+='<div class="msg err">العميل بدون اسم، اسأله عن اسمه</div><input id="nn" placeholder="اسم العميل" autocomplete="off"><button class="pri alt" id="sn">حفظ الاسم</button>';
- if(c.requested&&c.points>=c.requested.points)h+='<div class="reqbox">🎁 العميل طلب: <b>'+esc(c.requested.name)+'</b> · '+c.requested.points+' نقطة<label>آخر 4 أرقام من جوال العميل</label><input id="rl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="rq">تأكيد الاستبدال</button></div>';
+ if(c.requested&&c.points>=c.requested.points)h+='<div class="reqbox">🎁 العميل طلب: <b>'+esc(c.requested.name)+'</b> · '+c.requested.points+' نقطة'+(c.qr_token?'<div class="msg ok" style="margin-top:8px">تم التحقق بكود العميل ✔</div>':'<label>آخر 4 أرقام من جوال العميل</label><input id="rl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off">')+'<button class="pri alt big" id="rq">تأكيد الاستبدال</button></div>';
  if(c.free_drinks)h+='<div class="msg ok">🎉 المشروب التالي مجاني</div><label>آخر 4 أرقام من جوال العميل</label><input id="l4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="rd">استبدال المشروب المجاني</button>';
- else h+='<label>مبلغ الفاتورة (ريال)</label><input id="am" class="num big" inputmode="decimal" autocomplete="off"><p class="pv" id="pv"></p><button class="pri big" id="st">إضافة ختم</button>';
+ h+='<label>'+(c.free_drinks?'فاتورة جديدة بدون استبدال الآن (نقاط فقط)':'مبلغ الفاتورة (ريال)')+'</label><input id="am" class="num big" inputmode="decimal" autocomplete="off"><p class="pv" id="pv"></p><button class="pri big'+(c.free_drinks?' alt':'')+'" id="st">'+(c.free_drinks?'إضافة النقاط فقط':'إضافة ختم')+'</button>';
  var aff=(c.rewards||[]).filter(function(r){return r.points<=c.points});
  if(aff.length)h+='<details style="margin-top:16px"><summary style="cursor:pointer;font-weight:600">استبدال النقاط بمنتج ('+aff.length+' متاح)</summary><label>المنتج</label><select id="pr">'+aff.map(function(r){return '<option value="'+r.id+'">'+esc(r.name)+' · '+r.points+' نقطة</option>'}).join('')+'</select><label>آخر 4 أرقام من جوال العميل</label><input id="pl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="pd">استبدال بالنقاط</button></details>';
  $('cust').innerHTML=h;$('cust').classList.remove('hide');$('reg').classList.add('hide');
- if($('rq')){$('rq').onclick=redeemReq;$('rl4').onkeydown=function(e){if(e.key==='Enter')redeemReq()}}
+ if($('rq')){$('rq').onclick=redeemReq;if($('rl4'))$('rl4').onkeydown=function(e){if(e.key==='Enter')redeemReq()}}
  if($('pd')){$('pd').onclick=redeemPts;$('pl4').onkeydown=function(e){if(e.key==='Enter')redeemPts()}}
  if($('sn')){$('sn').onclick=saveName;$('nn').onkeydown=function(e){if(e.key==='Enter')saveName()}}
- if($('st')){$('st').onclick=stamp;$('am').onkeydown=function(e){if(e.key==='Enter')stamp()};$('am').oninput=preview;$('am').focus()}
+ if($('st')){$('st').onclick=stamp;$('am').onkeydown=function(e){if(e.key==='Enter')stamp()};$('am').oninput=preview;if(!c.free_drinks)$('am').focus()}
  if($('rd')){$('rd').onclick=redeem;$('l4').onkeydown=function(e){if(e.key==='Enter')redeem()};$('l4').focus()}}
-function preview(){var a=Number(amt($('am').value));$('pv').textContent=!(a>0)?'':a<cur.min_amount?'أقل من '+cur.min_amount+' ريال: لا ختم ولا نقاط':'+'+Math.floor(a*cur.points_per_riyal)+' نقطة وختم واحد'}
-async function saveName(){if(busy||!cur)return;busy=true;try{var c=await post('/api/set-name',{phone:cur.card_code,name:$('nn').value});c.rewards=cur.rewards;c.requested=cur.requested;c.stamped_minutes_ago=cur.stamped_minutes_ago;c.min_amount=cur.min_amount;c.points_per_riyal=cur.points_per_riyal;render(c);msg('تم حفظ الاسم ✔',true)}catch(e){fail(e)}busy=false}
-var OPS={stamp:'ختم',redeem:'مشروب مجاني',register:'تسجيل',points_redeem:'استبدال نقاط'};
+function preview(){var a=Number(amt($('am').value));$('pv').textContent=!(a>0)?'':a<cur.min_amount?'أقل من '+cur.min_amount+' ريال: لا ختم ولا نقاط':'+'+Math.floor(a*cur.points_per_riyal)+(cur.free_drinks?' نقطة فقط، والمشروب المجاني يبقى للعميل':' نقطة وختم واحد')}
+async function saveName(){if(busy||!cur)return;busy=true;try{var c=await post('/api/set-name',{phone:cur.card_code,name:$('nn').value});c.rewards=cur.rewards;c.requested=cur.requested;c.qr_token=cur.qr_token;c.stamped_minutes_ago=cur.stamped_minutes_ago;c.min_amount=cur.min_amount;c.points_per_riyal=cur.points_per_riyal;render(c);msg('تم حفظ الاسم ✔',true)}catch(e){fail(e)}busy=false}
+var OPS={stamp:'ختم',visit:'نقاط فقط',redeem:'مشروب مجاني',register:'تسجيل',points_redeem:'استبدال نقاط'};
 async function redeemReq(){if(busy||!cur||!cur.requested)return;busy=true;
- try{var r=await post('/api/redeem-points',{phone:cur.card_code,reward_id:cur.requested.id,last4:digits($('rl4').value)});banner(r.card.name+' ✔','تم استبدال '+r.item+' · −'+r.spent+' نقطة · الرصيد '+r.card.points,true);next();msg('');loadRecent()}catch(e){fail(e)}busy=false}
+ try{var r=await post('/api/redeem-points',{phone:cur.card_code,reward_id:cur.requested.id,last4:cur.qr_token?'':digits($('rl4').value),token:cur.qr_token||''});banner(r.card.name+' ✔','تم استبدال '+r.item+' · −'+r.spent+' نقطة · الرصيد '+r.card.points,true);next();msg('');loadRecent()}catch(e){fail(e)}busy=false}
 async function redeemPts(){if(busy||!cur)return;var sel=$('pr'),name=sel.options[sel.selectedIndex].text;if(!confirm('استبدال: '+name+'؟'))return;busy=true;
  try{var r=await post('/api/redeem-points',{phone:cur.card_code,reward_id:sel.value,last4:digits($('pl4').value)});banner(r.card.name+' ✔','تم استبدال '+r.item+' · −'+r.spent+' نقطة · الرصيد '+r.card.points,true);next();msg('');loadRecent()}catch(e){fail(e)}busy=false}
 async function loadRecent(){try{var d=await call('/api/recent');
  $('recent').innerHTML=d.items.length?d.items.map(function(t){
   var time=new Date(t.created_at).toLocaleTimeString('ar-SA',{timeZone:'Asia/Riyadh',hour:'2-digit',minute:'2-digit'});
-  return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);color:var(--ink)'+(t.undone?';text-decoration:line-through;opacity:.5':'')+'"><span>'+esc(time)+' · '+esc(t.customer)+' (…'+esc(t.last4)+') · '+OPS[t.type]+(t.amount?' · '+t.amount+' ريال':'')+(t.type==='points_redeem'?' · '+esc(t.note)+' ('+t.points_delta+')':'')+'</span>'
+  return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);color:var(--ink)'+(t.undone?';text-decoration:line-through;opacity:.5':'')+'"><span>'+esc(time)+' · '+esc(t.customer)+' (…'+esc(t.last4)+') · '+OPS[t.type]+(t.amount?' · '+t.amount+' ريال':'')+(t.type==='points_redeem'?' · '+esc(t.note)+' ('+t.points_delta+')':t.type==='visit'?' · +'+t.points_delta+' نقطة':'')+'</span>'
    +(t.undoable?'<button class="pri alt un" data-id="'+t.id+'" data-who="'+esc(t.customer)+'" data-am="'+t.amount+'" data-t="'+t.type+'" data-note="'+esc(t.note||'')+'" style="width:auto;margin:0;padding:6px 12px">تراجع</button>':'')+'</div>'}).join(''):'لا يوجد بعد';
  document.querySelectorAll('.un').forEach(function(b){b.onclick=function(){undo(b)}})}catch(e){if(e.status===401)boot()}}
-async function undo(b){if(busy||!confirm(b.dataset.t==='points_redeem'?'التراجع عن استبدال '+b.dataset.note+' للعميل '+b.dataset.who+'؟ ترجع النقاط':'التراجع عن ختم '+b.dataset.who+' بمبلغ '+b.dataset.am+' ريال؟'))return;busy=true;hideBanner();
+async function undo(b){if(busy||!confirm(b.dataset.t==='visit'?'التراجع عن نقاط '+b.dataset.who+' بمبلغ '+b.dataset.am+' ريال؟':b.dataset.t==='points_redeem'?'التراجع عن استبدال '+b.dataset.note+' للعميل '+b.dataset.who+'؟ ترجع النقاط':'التراجع عن ختم '+b.dataset.who+' بمبلغ '+b.dataset.am+' ريال؟'))return;busy=true;hideBanner();
  try{var r=await post('/api/undo',{id:b.dataset.id});banner('تم التراجع',r.card.name+' · الأختام '+r.card.cups+' / '+r.card.cups_per_reward+' · النقاط '+r.card.points,true);next();msg('')}catch(e){fail(e)}busy=false;loadRecent()}
 function stamped(before,r){if(!r.stamped){msg(r.message);return false}
+ if(r.points_only){banner(r.card.name+' ✔','+'+(r.card.points-before)+' نقطة · المشروب المجاني ما زال متاحًا',true);next();msg('');loadRecent();return true}
  banner(r.card.name+' ✔','الأختام '+r.card.cups+' / '+r.card.cups_per_reward+' · +'+(r.card.points-before)+' نقطة'+(r.reward_earned?' · المشروب القادم مجاني 🎉':''),r.reward_earned);next();msg('');loadRecent();return true}
 async function stamp(){if(busy||!cur)return;var a=amt($('am').value),c=cur;if(!(Number(a)>0)){msg('أدخل مبلغ الفاتورة');return}if(!bigOk(a))return;
  if(c.stamped_minutes_ago&&!confirm('هذا العميل أخذ ختم قبل '+c.stamped_minutes_ago+' دقيقة. هل هذه فاتورة جديدة؟'))return;
@@ -841,6 +881,7 @@ async function startScan(){msg('');hideBanner();seq++;clearPanels();$('q').value
 function tick(t){if(!stream)return;var v=$('vid');
  if(v.videoWidth&&t-lastScan>150){lastScan=t;var w=Math.min(640,v.videoWidth),h=Math.round(v.videoHeight*w/v.videoWidth);canvas.width=w;canvas.height=h;var x=canvas.getContext('2d',{willReadFrequently:true});x.drawImage(v,0,0,w,h);
   var r=jsQR(x.getImageData(0,0,w,h).data,w,h);
+  if(r&&/^LASR-[A-Z0-9]{12}$/i.test(r.data.trim())){stopScan();if(navigator.vibrate)navigator.vibrate(80);scanReq(r.data.trim().toUpperCase());return}
   if(r&&/^LAS-[A-Z0-9]{8}$/i.test(r.data.trim())){stopScan();$('q').value=r.data.trim().toUpperCase();if(navigator.vibrate)navigator.vibrate(80);lookup();return}}
  requestAnimationFrame(tick)}
 $('scan').onclick=startScan;$('stop').onclick=function(){stopScan();$('q').focus()};
