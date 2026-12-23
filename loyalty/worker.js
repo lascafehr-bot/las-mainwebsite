@@ -560,6 +560,12 @@ async function api(req, env, url, ctx) {
     });
   }
 
+  if (path === '/api/admin/report' && method === 'GET') {
+    const per = url.searchParams.get('period'), period = ['today', '7', '30', 'all'].includes(per) ? per : '30';
+    const bp = Number(url.searchParams.get('branch'));
+    return json(await buildReport(env, Number.isInteger(bp) && bp > 0 ? bp : null, period));
+  }
+
   // the points catalog: edit a price, hide an item, add one
   if (path === '/api/admin/rewards' && method === 'GET') {
     const { results } = await env.DB.prepare('SELECT id, name, points, active, in_stock FROM rewards ORDER BY points, id').all();
@@ -630,6 +636,7 @@ export default {
       if (url.pathname === '/card' || url.pathname.startsWith('/c/')) return html(customerPage());
       if (url.pathname === '/staff') return html(staffPage());
       if (url.pathname === '/admin') return html(adminPage());
+      if (url.pathname === '/admin/stats') return html(statsPage());
       if (url.pathname === '/guide') return html(guidePage());
       return new Response('Not found', { status: 404 });
     } catch (e) {
@@ -940,8 +947,183 @@ function guidePage() {
 <p><button class="pri" onclick="print()">طباعة</button></p></div></body></html>`;
 }
 
+// ---- statistics for /admin/stats: one call returns every section for a period (today | 7 | 30 | all) and an optional branch ----
+async function buildReport(env, branch, period) {
+  const DAY = 86400000, now = Date.now(), today = dayStart(now), O = RIYADH_OFFSET;
+  const days = period === 'today' ? 1 : period === '7' ? 7 : period === '30' ? 30 : null;
+  const from = days ? today - (days - 1) * DAY : 0;
+  const prevFrom = days ? from - days * DAY : null;
+  const nSeries = days && days > 1 ? days : period === 'today' ? 7 : 30;
+  const seriesFrom = today - (nSeries - 1) * DAY;
+  const F = '(?1 IS NULL OR t.branch_id = ?1)';
+  const q = (sql) => env.DB.prepare(sql).bind(branch);
+  const BILL = "t.type IN ('stamp','visit') AND " + LIVE;
+  const GIFT = "t.type = 'points_redeem' AND " + LIVE;
+  const dayExpr = '((t.created_at + ' + O + ') / 86400000)';
+  const cfg = await getSettings(env);
+  const minReward = (await env.DB.prepare('SELECT MIN(points) AS m FROM rewards WHERE active = 1 AND in_stock = 1').first().catch(() => null))?.m || 0;
+
+  const [tot, prev, cnt, dBills, dGifts, dRegs, gifts, heat, holders, allPts, act, cups, staff, brs, branches] = await Promise.all([
+    q("SELECT COUNT(*) AS bills, COALESCE(SUM(t.amount),0) AS sales, COALESCE(SUM(t.points_delta),0) AS pts, COALESCE(SUM(t.type='stamp'),0) AS cups FROM transactions t WHERE " + BILL + " AND t.created_at >= " + from + " AND " + F).first(),
+    days ? q("SELECT COUNT(*) AS bills, COALESCE(SUM(t.amount),0) AS sales FROM transactions t WHERE " + BILL + " AND t.created_at >= " + prevFrom + " AND t.created_at < " + from + " AND " + F).first() : Promise.resolve(null),
+    q("SELECT COALESCE(SUM(t.type='redeem'),0) AS free, COALESCE(SUM(t.type='points_redeem'),0) AS gifts, COALESCE(-SUM(CASE WHEN t.type='points_redeem' THEN t.points_delta END),0) AS spent, COALESCE(SUM(t.type='register' AND t.staff_name != '" + 'تسجيل ذاتي' + "'),0) AS reg_staff, COALESCE(SUM(t.type='register' AND t.staff_name = '" + 'تسجيل ذاتي' + "'),0) AS reg_self, COALESCE(SUM(t.type='undo'),0) AS undos, COALESCE(SUM(t.type='redeem_failed'),0) AS failed FROM transactions t WHERE t.created_at >= " + from + " AND " + F + " AND ((t.type = 'points_redeem' AND " + LIVE + ") OR t.type IN ('redeem','register','undo','redeem_failed'))").first(),
+    q("SELECT " + dayExpr + " AS d, COUNT(*) AS n, COALESCE(SUM(t.amount),0) AS s FROM transactions t WHERE " + BILL + " AND t.created_at >= " + seriesFrom + " AND " + F + " GROUP BY d").all(),
+    q("SELECT " + dayExpr + " AS d, COUNT(*) AS n FROM transactions t WHERE " + GIFT + " AND t.created_at >= " + seriesFrom + " AND " + F + " GROUP BY d").all(),
+    q("SELECT " + dayExpr + " AS d, COUNT(*) AS n FROM transactions t WHERE t.type = 'register' AND t.created_at >= " + seriesFrom + " AND " + F + " GROUP BY d").all(),
+    q("SELECT REPLACE(t.note, ' (بالكود)', '') AS name, COUNT(*) AS n, -SUM(t.points_delta) AS pts FROM transactions t WHERE " + GIFT + " AND t.created_at >= " + from + " AND " + F + " GROUP BY name ORDER BY n DESC, pts DESC LIMIT 12").all(),
+    q("SELECT (" + dayExpr + " + 4) % 7 AS wd, CAST(((t.created_at + " + O + ") % 86400000) / 3600000 AS INTEGER) AS h, COUNT(*) AS n, COALESCE(SUM(t.amount),0) AS s FROM transactions t WHERE " + BILL + " AND t.created_at >= " + from + " AND " + F + " GROUP BY wd, h").all(),
+    env.DB.prepare('SELECT COUNT(*) AS customers, COALESCE(SUM(points),0) AS points, COALESCE(SUM(points >= ?1 AND ?1 > 0),0) AS can_gift, COALESCE(SUM(cups >= ?2),0) AS free_waiting, COALESCE(SUM(cups = ?2 - 1),0) AS one_away FROM customers').bind(minReward, cfg.cups).first(),
+    env.DB.prepare("SELECT COALESCE(SUM(CASE WHEN t.type IN ('stamp','visit') THEN t.points_delta END),0) AS issued, COALESCE(-SUM(CASE WHEN t.type = 'points_redeem' THEN t.points_delta END),0) AS spent FROM transactions t WHERE (t.type IN ('stamp','visit','points_redeem')) AND " + LIVE).first(),
+    q("SELECT COUNT(*) AS active, COALESCE(SUM(n >= 2),0) AS again FROM (SELECT t.customer_id, COUNT(*) AS n FROM transactions t WHERE " + BILL + " AND t.created_at >= " + from + " AND " + F + " GROUP BY t.customer_id)").first(),
+    env.DB.prepare('SELECT cups, COUNT(*) AS n FROM customers GROUP BY cups ORDER BY cups').all(),
+    q("SELECT t.staff_name AS name, t.branch_name AS branch, COALESCE(SUM(CASE WHEN t.type IN ('stamp','visit') AND " + LIVE + " THEN 1 END),0) AS bills, COALESCE(SUM(CASE WHEN t.type IN ('stamp','visit') AND " + LIVE + " THEN t.amount END),0) AS sales, COALESCE(SUM(t.type='redeem'),0) AS free, COALESCE(SUM(CASE WHEN t.type='points_redeem' AND " + LIVE + " THEN 1 END),0) AS gifts, COALESCE(SUM(t.type='register'),0) AS regs, COALESCE(SUM(t.type='undo'),0) AS undos, COALESCE(SUM(t.type='redeem_failed'),0) AS failed FROM transactions t WHERE t.created_at >= " + from + " AND " + F + " AND t.staff_name != '" + 'تسجيل ذاتي' + "' AND t.staff_name != 'Admin' AND t.type != 'import' GROUP BY t.staff_name, t.branch_name ORDER BY bills DESC").all(),
+    env.DB.prepare("SELECT t.branch_name AS name, COUNT(*) AS bills, COALESCE(SUM(t.amount),0) AS sales, COALESCE(SUM(t.type='stamp'),0) AS cups FROM transactions t WHERE " + BILL + " AND t.created_at >= " + from + " GROUP BY t.branch_id ORDER BY bills DESC").all(),
+    env.DB.prepare('SELECT id, name FROM branches ORDER BY id').all(),
+  ]);
+  const series = (r) => r.results.map((x) => [x.d, x.n, x.s ?? 0]);
+  return {
+    period, branch, from, today_idx: Math.floor((now + O) / DAY), n_series: nSeries, cups_per_reward: cfg.cups, min_reward: minReward,
+    totals: { ...tot, avg: tot.bills ? tot.sales / tot.bills : 0 }, prev,
+    counts: cnt,
+    daily: { bills: series(dBills), gifts: series(dGifts), regs: series(dRegs) },
+    gifts: gifts.results, heat: heat.results,
+    points: { ...holders, all_issued: allPts.issued, all_spent: allPts.spent },
+    customers: { total: holders.customers, active: act.active, returning: act.again, cups: cups.results },
+    staff: staff.results, branches_cmp: brs.results, branches: branches.results,
+  };
+}
+
+function statsPage() {
+  return head('إحصائيات لاس') + String.raw`<style>
+.st-top{position:sticky;top:0;z-index:5;background:var(--sand);padding:10px 0 6px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chips button{border:1px solid var(--line);background:#fff;border-radius:99px;padding:6px 14px;font:inherit;font-size:.88rem;color:var(--ink);cursor:pointer}
+.chips button.on{background:var(--teal);color:#fff;border-color:var(--teal)}
+.chips select{width:auto;padding:6px 12px;border-radius:99px;font-size:.88rem}
+.tabs{display:flex;gap:8px;overflow-x:auto;padding:10px 0 4px;scrollbar-width:none}
+.tabs button{flex:none;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:84px;border:1px solid var(--line);background:#fff;border-radius:14px;padding:8px 10px;font:inherit;font-size:.82rem;color:var(--mut);cursor:pointer}
+.tabs button i{font-style:normal;font-size:1.3rem}
+.tabs button.on{background:var(--teal);color:#fff;border-color:var(--teal)}
+.kp{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}
+.kc{background:#fff;border:1px solid var(--line);border-radius:14px;padding:12px;position:relative;overflow:hidden}
+.kc:before{content:"";position:absolute;inset-inline-start:0;top:0;bottom:0;width:4px;background:var(--copper)}
+.kc small{display:block;color:var(--mut);font-size:.8rem}.kc b{display:block;font-size:1.55rem;line-height:1.3;color:var(--teal)}
+.kc em{font-style:normal;font-size:.78rem}.up{color:var(--ok)}.dn{color:var(--bad)}.fl{color:var(--mut)}
+.note{background:#fff7ec;border:1px solid #ecd9bf;border-radius:12px;padding:10px 12px;margin-bottom:12px;font-size:.92rem}
+.hb{display:flex;align-items:center;gap:8px;margin:7px 0;font-size:.9rem}
+.hb .nm{flex:0 0 38%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hb .tr{flex:1;background:#f1ebe0;border-radius:99px;height:14px;overflow:hidden}
+.hb .tr i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--copper),#c68e65)}
+.hb .v{flex:0 0 auto;min-width:54px;text-align:left;direction:ltr;color:var(--teal);font-weight:600}
+.hm{display:grid;grid-template-columns:44px repeat(24,1fr);gap:2px;direction:ltr;font-size:.62rem;color:var(--mut)}
+.hm div{aspect-ratio:1;border-radius:3px;background:#f1ebe0}.hm .l{aspect-ratio:auto;background:none;display:flex;align-items:center;justify-content:flex-end;padding-inline-end:4px;font-size:.7rem;direction:rtl}
+.hm .hh{aspect-ratio:auto;background:none;text-align:center}
+.chart svg{width:100%;height:auto;display:block}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+table.t{width:100%;border-collapse:collapse;font-size:.88rem}table.t td,table.t th{border-bottom:1px solid var(--line);padding:7px 6px;text-align:start}table.t th{color:var(--mut);font-weight:500}
+.empty{color:var(--mut);padding:14px;text-align:center}
+@media print{.st-top,header.top{display:none}}
+</style>
+<header class="top">${LOGO}<b>إحصائيات لاس</b><a href="/admin" style="color:#fff;font-size:.9rem">→ لوحة الإدارة</a></header>
+<div class="wrap wide">
+<div id="deny" class="box hide"><h2>تسجيل الدخول مطلوب</h2><p>افتح <a href="/admin">لوحة الإدارة</a> وسجّل دخولك، ثم ارجع لهذه الصفحة.</p></div>
+<div id="app" class="hide">
+ <div class="st-top">
+  <div class="chips" id="per"></div>
+  <div class="tabs" id="tabs"></div>
+ </div>
+ <div id="view"></div>
+ <p style="color:var(--mut);font-size:.8rem;text-align:center">الإحصائيات تبدأ من تشغيل النظام الجديد، ولا تشمل عمليات بونات القديمة.</p>
+</div></div><script>${CUP_JS}
+var PER=[['today','اليوم'],['7','٧ أيام'],['30','٣٠ يومًا'],['all','الكل']],
+ TABS=[['ov','📊','نظرة عامة'],['gf','🎁','الهدايا'],['tm','🕒','الأوقات'],['pt','⭐','النقاط'],['cu','👥','العملاء'],['tt','🧑‍🍳','الفريق']],
+ WD=['الأحد','الاثنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'],
+ st={tab:'ov',per:'30',br:'',d:null};
+function N(x){return Number(x||0).toLocaleString('en')}
+function M(x){return N(Math.round(Number(x||0)))+' ر.س'}
+function hl(h){h=Number(h);var s=h<12?'ص':'م',v=h%12===0?12:h%12;return v+' '+s}
+function dl(idx){var d=new Date(idx*86400000);return d.getUTCDate()+'/'+(d.getUTCMonth()+1)}
+function kpi(label,val,delta){var e='';if(delta!=null&&isFinite(delta)){var c=delta>0.5?'up':delta<-0.5?'dn':'fl';e='<em class="'+c+'">'+(delta>0.5?'▲ ':delta<-0.5?'▼ ':'● ')+Math.abs(Math.round(delta))+'% عن الفترة السابقة</em>'}return '<div class="kc"><small>'+label+'</small><b>'+val+'</b>'+e+'</div>'}
+function pct(a,b){return b>0?(a-b)/b*100:(a>0?100:null)}
+function fill(rows,n,today){var m={};rows.forEach(function(r){m[r[0]]=r});var o=[];for(var i=n-1;i>=0;i--){var k=today-i;o.push({k:k,n:m[k]?m[k][1]:0,s:m[k]?m[k][2]:0})}return o}
+function bars(vals,labels,color){var W=640,H=170,pad=26,n=vals.length,mx=Math.max.apply(null,vals.concat([1])),bw=(W-8)/n,s='<svg viewBox="0 0 '+W+' '+H+'" direction="ltr">';
+ for(var g=0;g<=3;g++){var y=pad/2+(H-pad-pad/2)*g/3;s+='<line x1="0" x2="'+W+'" y1="'+y+'" y2="'+y+'" stroke="#eee5d6" stroke-width="1"/>'}
+ vals.forEach(function(v,i){var h=(H-pad-pad/2)*v/mx,x=4+i*bw+bw*0.12,y=H-pad-h;s+='<rect x="'+x+'" y="'+y+'" width="'+(bw*0.76)+'" height="'+Math.max(h,v>0?2:0)+'" rx="3" fill="'+(color||'#a58670')+'"><title>'+labels[i]+': '+N(v)+'</title></rect>';
+  if(n<=14||i%Math.ceil(n/10)===0||i===n-1)s+='<text x="'+(x+bw*0.38)+'" y="'+(H-8)+'" font-size="11" text-anchor="middle" fill="#6f7686">'+labels[i]+'</text>';
+  if(n<=10&&v>0)s+='<text x="'+(x+bw*0.38)+'" y="'+(y-4)+'" font-size="11" text-anchor="middle" fill="#3d4864">'+N(v)+'</text>'});
+ return s+'</svg>'}
+function hbars(items,fmt){var mx=Math.max.apply(null,items.map(function(i){return i.v}).concat([1]));return items.map(function(i){return '<div class="hb"><span class="nm" title="'+esc(i.l)+'">'+esc(i.l)+'</span><span class="tr"><i style="width:'+Math.max(3,i.v/mx*100)+'%"></i></span><span class="v">'+(fmt?fmt(i.v):N(i.v))+'</span></div>'}).join('')}
+function box(title,inner){return '<div class="box"><h2>'+title+'</h2>'+inner+'</div>'}
+function empty(){return '<div class="empty">لا توجد بيانات في هذه الفترة</div>'}
+
+function vOv(d){var t=d.totals,p=d.prev,c=d.counts,days=fill(d.daily.bills,d.n_series,d.today_idx);
+ var h='<div class="kp">'+kpi('عدد الفواتير',N(t.bills),p?pct(t.bills,p.bills):null)+kpi('المبيعات عبر الولاء',M(t.sales),p?pct(t.sales,p.sales):null)+kpi('متوسط الفاتورة',M(t.avg))+kpi('الأكواب المضافة',N(t.cups))
+  +kpi('مشروبات مجانية',N(c.free))+kpi('هدايا بالنقاط',N(c.gifts))+kpi('عملاء جدد',N(+c.reg_staff+ +c.reg_self))+kpi('نقاط مُنحت',N(t.pts))+'</div>';
+ h+=box('الفواتير خلال آخر '+d.n_series+' يومًا','<div class="chart">'+bars(days.map(function(x){return x.n}),days.map(function(x){return dl(x.k)}))+'</div>');
+ h+=box('المبيعات اليومية (ر.س)','<div class="chart">'+bars(days.map(function(x){return Math.round(x.s)}),days.map(function(x){return dl(x.k)}),'#3d4864')+'</div>');
+ if(d.branches_cmp.length>1)h+=box('مقارنة الفروع','<table class="t"><tr><th>الفرع</th><th>الفواتير</th><th>المبيعات</th><th>الأكواب</th></tr>'+d.branches_cmp.map(function(b){return '<tr><td>'+esc(b.name)+'</td><td>'+N(b.bills)+'</td><td>'+M(b.sales)+'</td><td>'+N(b.cups)+'</td></tr>'}).join('')+'</table>');
+ return h}
+
+function vGf(d){var g=d.gifts,c=d.counts,days=fill(d.daily.gifts,d.n_series,d.today_idx),h='';
+ if(g.length)h+='<div class="note">🏆 الأكثر استبدالًا: <b>'+esc(g[0].name)+'</b> ('+N(g[0].n)+' مرة)</div>';
+ h+='<div class="kp">'+kpi('هدايا مستبدلة',N(c.gifts))+kpi('نقاط صُرفت',N(c.spent))+kpi('مشروبات مجانية (٥ أكواب)',N(c.free))+kpi('متوسط نقاط الهدية',c.gifts?N(Math.round(c.spent/c.gifts)):'0')+'</div>';
+ h+=box('أكثر المنتجات استبدالًا',g.length?hbars(g.map(function(x){return {l:x.name,v:x.n}}),function(v){return N(v)+' مرة'}):empty());
+ if(g.length)h+=box('النقاط المصروفة لكل منتج',hbars(g.slice().sort(function(a,b){return b.pts-a.pts}).map(function(x){return {l:x.name,v:x.pts}}),function(v){return N(v)+' نقطة'}));
+ h+=box('الهدايا خلال آخر '+d.n_series+' يومًا','<div class="chart">'+bars(days.map(function(x){return x.n}),days.map(function(x){return dl(x.k)}),'#c68e65')+'</div>');
+ return h}
+
+function vTm(d){var grid={},wdT=[0,0,0,0,0,0,0],hT=[],i,j,mx=1;for(i=0;i<24;i++)hT[i]=0;
+ d.heat.forEach(function(r){grid[r.wd+'_'+r.h]=r.n;wdT[r.wd]+=r.n;hT[r.h]+=r.n;if(r.n>mx)mx=r.n});
+ var bw=0,bwi=0,bh=0,bhi=0;for(i=0;i<7;i++)if(wdT[i]>bw){bw=wdT[i];bwi=i}for(i=0;i<24;i++)if(hT[i]>bh){bh=hT[i];bhi=i}
+ var h='';if(!bw)return empty();
+ h+='<div class="note">🔥 أزحم يوم: <b>'+WD[bwi]+'</b> ('+N(bw)+' فاتورة) · أزحم ساعة: <b>'+hl(bhi)+'</b> ('+N(bh)+' فاتورة)</div>';
+ var hm='<div class="hm"><div class="l"></div>';for(j=0;j<24;j++)hm+='<div class="hh">'+(j%3===0?j:'')+'</div>';
+ for(i=0;i<7;i++){hm+='<div class="l">'+WD[i]+'</div>';for(j=0;j<24;j++){var n=grid[i+'_'+j]||0,a=n?0.15+0.85*n/mx:0;hm+='<div title="'+WD[i]+' '+hl(j)+': '+n+' فاتورة" style="'+(n?'background:rgba(165,134,112,'+a.toFixed(2)+')':'')+'"></div>'}}
+ h+=box('خريطة الازدحام (يوم × ساعة)',hm+'</div><p style="color:var(--mut);font-size:.8rem;margin:8px 0 0">الأغمق = أكثر فواتير. الساعات بتوقيت الرياض (٠–٢٣).</p>');
+ h+='<div class="two">'+box('الفواتير حسب اليوم','<div class="chart">'+bars(wdT,WD.map(function(x){return x.slice(0,4)}))+'</div>')+box('الفواتير حسب الساعة','<div class="chart">'+bars(hT.slice(6),hT.slice(6).map(function(_,k){return hl(k+6)}),'#3d4864')+'</div>')+'</div>';
+ return h}
+
+function vPt(d){var p=d.points,v=Math.round(p.points/7),h='';
+ h+='<div class="kp">'+kpi('نقاط عند العملاء الآن',N(p.points))+kpi('قيمة تقريبية للمنتجات',M(v))+kpi('عملاء يستطيعون استبدال هدية',N(p.can_gift))+kpi('مشروب مجاني ينتظر',N(p.free_waiting))+kpi('على بُعد كوب واحد',N(p.one_away))+'</div>';
+ h+='<div class="note">القيمة التقريبية = النقاط ÷ ٧ (كل ٧ نقاط ≈ ريال من سعر المنتج). هي تقدير لما قد تكلّفه الهدايا إذا استُبدلت كلها، وليست مبلغًا مستحقًا الآن.</div>';
+ h+=box('حركة النقاط منذ التشغيل',hbars([{l:'منحناها بالفواتير',v:p.all_issued},{l:'صُرفت في هدايا',v:p.all_spent}],function(v){return N(v)+' نقطة'})+'<p style="color:var(--mut);font-size:.8rem;margin:8px 0 0">لا تشمل النقاط المستوردة من بونات.</p>');
+ h+=box('هذه الفترة',hbars([{l:'نقاط مُنحت',v:d.totals.pts},{l:'نقاط صُرفت',v:d.counts.spent}],function(v){return N(v)+' نقطة'}));
+ return h}
+
+function vCu(d){var c=d.customers,days=fill(d.daily.regs,d.n_series,d.today_idx),rate=c.active?Math.round(c.returning/c.active*100):0,
+ cups=[];for(var i=0;i<=d.cups_per_reward;i++){var f=c.cups.filter(function(x){return x.cups===i})[0];cups.push({l:i===d.cups_per_reward?i+' أكواب (مشروب مجاني)':i+(i===1?' كوب':' أكواب'),v:f?f.n:0})}
+ var h='<div class="kp">'+kpi('إجمالي العملاء',N(c.total))+kpi('نشطون في الفترة',N(c.active))+kpi('عادوا أكثر من مرة',N(c.returning))+kpi('نسبة العودة',rate+'%')+'</div>';
+ h+=box('تسجيلات جديدة خلال آخر '+d.n_series+' يومًا','<div class="chart">'+bars(days.map(function(x){return x.n}),days.map(function(x){return dl(x.k)}),'#3d4864')+'</div><p style="color:var(--mut);font-size:.8rem;margin:8px 0 0">تسجيل بواسطة الكاشير: '+N(d.counts.reg_staff)+' · تسجيل ذاتي من العميل: '+N(d.counts.reg_self)+' (في الفترة المختارة)</p>');
+ h+=box('أين وصل العملاء في بطاقاتهم',hbars(cups));
+ return h}
+
+function vTt(d){var s=d.staff,h='';
+ if(!s.length)return empty();
+ var tf=s.reduce(function(a,x){return a+ +x.failed},0),tu=s.reduce(function(a,x){return a+ +x.undos},0);
+ h+='<div class="kp">'+kpi('محاولات رقم خاطئ',N(tf))+kpi('عمليات تراجع',N(tu))+'</div>';
+ if(tf>=5)h+='<div class="note">⚠ محاولات الرقم الخاطئ مرتفعة. راجع «آخر النشاطات» في لوحة الإدارة.</div>';
+ h+=box('أداء الكاشير',hbars(s.map(function(x){return {l:x.name+' · '+x.branch,v:x.bills}}),function(v){return N(v)+' فاتورة'}));
+ h+=box('التفاصيل','<div class="scroll"><table class="t"><tr><th>الموظف</th><th>الفرع</th><th>فواتير</th><th>مبيعات</th><th>مجاني</th><th>هدايا</th><th>تسجيل</th><th>تراجع</th><th>رقم خاطئ</th></tr>'+s.map(function(x){return '<tr><td>'+esc(x.name)+'</td><td>'+esc(x.branch)+'</td><td>'+N(x.bills)+'</td><td>'+M(x.sales)+'</td><td>'+N(x.free)+'</td><td>'+N(x.gifts)+'</td><td>'+N(x.regs)+'</td><td>'+N(x.undos)+'</td><td>'+N(x.failed)+'</td></tr>'}).join('')+'</table></div>');
+ return h}
+
+var VIEWS={ov:vOv,gf:vGf,tm:vTm,pt:vPt,cu:vCu,tt:vTt};
+function paint(){
+ $('per').innerHTML=PER.map(function(x){return '<button class="'+(x[0]===st.per?'on':'')+'" data-p="'+x[0]+'">'+x[1]+'</button>'}).join('')
+  +(st.d?'<select id="br"><option value="">كل الفروع</option>'+st.d.branches.map(function(b){return '<option value="'+b.id+'"'+(String(b.id)===st.br?' selected':'')+'>'+esc(b.name)+'</option>'}).join('')+'</select>':'');
+ $('tabs').innerHTML=TABS.map(function(x){return '<button class="'+(x[0]===st.tab?'on':'')+'" data-t="'+x[0]+'"><i>'+x[1]+'</i>'+x[2]+'</button>'}).join('');
+ document.querySelectorAll('#per button').forEach(function(b){b.onclick=function(){st.per=b.dataset.p;load()}});
+ document.querySelectorAll('#tabs button').forEach(function(b){b.onclick=function(){st.tab=b.dataset.t;paint()}});
+ if($('br'))$('br').onchange=function(){st.br=this.value;load()};
+ $('view').innerHTML=st.d?VIEWS[st.tab](st.d):'<div class="empty">جارٍ التحميل…</div>'}
+async function load(){
+ try{st.d=null;paint();st.d=await call('/api/admin/report?period='+st.per+(st.br?'&branch='+st.br:''));$('app').classList.remove('hide');$('deny').classList.add('hide');paint()}
+ catch(e){$('app').classList.add('hide');$('deny').classList.remove('hide')}}
+load();
+</script></body></html>`;
+}
+
 function adminPage() {
-  return head('لوحة الإدارة · لاس') + `<header class="top">${LOGO}<b>لوحة الإدارة</b><button id="out" class="hide">خروج</button></header><div class="wrap wide">
+  return head('لوحة الإدارة · لاس') + `<header class="top">${LOGO}<b>لوحة الإدارة</b><a href="/admin/stats" style="color:#fff;font-size:.9rem;border:1px solid #fff6;border-radius:8px;padding:4px 10px;text-decoration:none">📊 الإحصائيات</a><button id="out" class="hide">خروج</button></header><div class="wrap wide">
 <div id="login" class="box hide" style="max-width:420px;margin:auto"><h2>دخول المدير</h2><label>اسم المستخدم</label><input id="u" value="admin" class="ltr"><label>كلمة المرور</label><input id="p" type="password" class="num"><button class="pri" id="lg">دخول</button><div id="lerr" class="msg err hide"></div></div>
 <div id="app" class="hide">
  <div class="box"><label style="margin:0 0 4px">الفرع</label><select id="br"></select></div>
