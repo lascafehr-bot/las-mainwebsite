@@ -113,7 +113,7 @@ async function findCustomer(env, q) {
 
 // the products customers can get with points; an empty list (e.g. table not created yet) just hides the section
 const getRewards = (env) =>
-  env.DB.prepare('SELECT id, name, points FROM rewards WHERE active = 1 ORDER BY points, id').all().then((r) => r.results.map((x) => ({ ...x, img: !!REWARD_IMG[x.id], grp: REWARD_META[x.id]?.[0] || 'other', en: REWARD_META[x.id]?.[1] || '' })), () => []);
+  env.DB.prepare('SELECT id, name, points, in_stock FROM rewards WHERE active = 1 ORDER BY points, id').all().then((r) => r.results.map((x) => ({ id: x.id, name: x.name, points: x.points, stock: !!x.in_stock, img: !!REWARD_IMG[x.id], grp: REWARD_META[x.id]?.[0] || 'other', en: REWARD_META[x.id]?.[1] || '' })), () => []);
 
 // customers see the list only when REWARDS_PUBLIC is 1; before that /card?rewards=test shows it for checking
 const publicRewards = (env, url) => (env.REWARDS_PUBLIC === '1' || url.searchParams.get('rewards') === 'test' ? getRewards(env) : []);
@@ -276,6 +276,7 @@ async function api(req, env, url, ctx) {
     if (!c) return fail('لم نجد البطاقة', 404);
     const r = await env.DB.prepare('SELECT * FROM rewards WHERE id = ? AND active = 1').bind(Number(body.reward_id)).first();
     if (!r) return fail('المنتج غير متاح', 404);
+    if (!r.in_stock) return fail('المنتج غير متاح حاليًا', 409);
     if (c.points < r.points) return fail('النقاط غير كافية', 409);
     const token = newRequestToken();
     await env.DB.prepare('INSERT OR REPLACE INTO reward_requests (customer_id, reward_id, created_at, token) VALUES (?,?,?,?)').bind(c.id, r.id, Date.now(), token).run();
@@ -438,6 +439,7 @@ async function api(req, env, url, ctx) {
     if (!c) return fail('العميل غير مسجل', 404);
     const r = await env.DB.prepare('SELECT * FROM rewards WHERE id = ? AND active = 1').bind(Number(body.reward_id)).first();
     if (!r) return fail('المنتج غير متاح', 404);
+    if (!r.in_stock) return fail('المنتج غير متاح حاليًا', 409);
     if (c.points < r.points) return fail('النقاط غير كافية: المطلوب ' + r.points + ' والرصيد ' + c.points, 409);
     const tok = String(body.token || '').toUpperCase();
     const viaQr = tok && await env.DB.prepare('SELECT 1 FROM reward_requests WHERE customer_id = ? AND reward_id = ? AND token = ? AND created_at > ?').bind(c.id, r.id, tok, Date.now() - REQ_TTL).first().catch(() => null);
@@ -560,7 +562,7 @@ async function api(req, env, url, ctx) {
 
   // the points catalog: edit a price, hide an item, add one
   if (path === '/api/admin/rewards' && method === 'GET') {
-    const { results } = await env.DB.prepare('SELECT id, name, points, active FROM rewards ORDER BY points, id').all();
+    const { results } = await env.DB.prepare('SELECT id, name, points, active, in_stock FROM rewards ORDER BY points, id').all();
     return json({ items: results });
   }
   if (path === '/api/admin/rewards' && method === 'POST') {
@@ -568,13 +570,14 @@ async function api(req, env, url, ctx) {
     if (name.length < 2) return fail('اسم المنتج مطلوب');
     if (!(Number.isInteger(points) && points > 0 && points <= 100000)) return fail('النقاط غير صحيحة');
     const active = body.active === false || body.active === 0 ? 0 : 1;
+    const stock = body.in_stock === false || body.in_stock === 0 ? 0 : 1;
     if (body.id) {
       if (await env.DB.prepare('SELECT 1 FROM rewards WHERE name = ? AND id != ?').bind(name, Number(body.id)).first()) return fail('الاسم مستخدم', 409);
-      const up = await env.DB.prepare('UPDATE rewards SET name = ?, points = ?, active = ? WHERE id = ?').bind(name, points, active, Number(body.id)).run();
+      const up = await env.DB.prepare('UPDATE rewards SET name = ?, points = ?, active = ?, in_stock = ? WHERE id = ?').bind(name, points, active, stock, Number(body.id)).run();
       if (up.meta.changes === 0) return fail('المنتج غير موجود', 404);
     } else {
       if (await env.DB.prepare('SELECT 1 FROM rewards WHERE name = ?').bind(name).first()) return fail('الاسم مستخدم', 409);
-      await env.DB.prepare('INSERT INTO rewards (name, points, active) VALUES (?,?,?)').bind(name, points, active).run();
+      await env.DB.prepare('INSERT INTO rewards (name, points, active, in_stock) VALUES (?,?,?,?)').bind(name, points, active, stock).run();
     }
     return json({ ok: true });
   }
@@ -674,6 +677,7 @@ button.pri:disabled{opacity:.5}button.alt{background:var(--copper)}
 .rws button.pri{margin-top:12px}
 .rwn{margin:0 0 10px;color:var(--mut);font-size:.9rem}.rwn b{color:var(--ink)}
 .chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:4px}
+.rwc.na{opacity:.55}
 button.rwt{flex:none;border:1px solid var(--line);background:#fff;border-radius:99px;padding:6px 14px;font:inherit;font-size:.85rem;color:var(--ink);cursor:pointer}button.rwt.on{background:var(--teal);color:#fff;border-color:var(--teal)}
 .rwg{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .rwc{border:1px solid var(--line);border-radius:14px;padding:8px;text-align:center;background:#fff;opacity:.6;display:flex;flex-direction:column;gap:2px}
@@ -742,17 +746,17 @@ function v60(f,done,total){
  if(!done)s+='<circle class="drop" cx="84" cy="88" r="2.8" fill="#a58670"/><circle class="drop d2" cx="84" cy="88" r="2.8" fill="#a58670"/>';
  else s+='<g fill="none" stroke="#a58670" stroke-width="2" stroke-linecap="round"><path class="steam" d="M70 10q-5-5 0-10t0-9"/><path class="steam s2" d="M84 10q-5-5 0-10t0-9"/><path class="steam s3" d="M98 10q-5-5 0-10t0-9"/></g>';
  return s+'</svg>'}
-var GRP=[['all','الكل'],['hot','ساخنة'],['cold','باردة'],['fresh','منعشة'],['dessert','حلويات وفطائر']];
+var GRP=[['all','الكل'],['hot','ساخنة'],['cold','باردة'],['fresh','منعشة'],['dessert','حلويات وفطائر'],['beans','البن والجرانولا']];
 function rewardsHtml(c,g){var rw=c.rewards||[];if(!rw.length)return '';g=g||'all';
- function tile(r){var ok=c.points>=r.points;
-  return '<div class="rwc'+(ok?' ok':'')+'" data-id="'+r.id+'">'+(r.img?'<img loading="lazy" alt="" src="/rewards/'+r.id+'.jpg">':'<div class="ph"></div>')+'<b>'+esc(r.name)+'</b>'+(r.en?'<small>'+esc(r.en)+'</small>':'')+'<span class="pt">'+r.points+' نقطة</span>'+(ok?'<em>متاح لك ✔</em>':'<em class="lk">باقي '+(r.points-c.points)+' نقطة</em>')+'</div>'}
- var aff=rw.filter(function(r){return r.points<=c.points}),nxt=rw.filter(function(r){return r.points>c.points})[0]||null;
+ function tile(r){var ok=r.stock&&c.points>=r.points;
+  return '<div class="rwc'+(ok?' ok':'')+(r.stock?'':' na')+'" data-id="'+r.id+'">'+(r.img?'<img loading="lazy" alt="" src="/rewards/'+r.id+'.jpg">':'<div class="ph"></div>')+'<b>'+esc(r.name)+'</b>'+(r.en?'<small>'+esc(r.en)+'</small>':'')+'<span class="pt">'+r.points+' نقطة</span>'+(!r.stock?'<em class="lk">غير متاح حاليًا</em>':ok?'<em>متاح لك ✔</em>':'<em class="lk">باقي '+(r.points-c.points)+' نقطة</em>')+'</div>'}
+ var av=rw.filter(function(r){return r.stock}),aff=av.filter(function(r){return r.points<=c.points}),nxt=av.filter(function(r){return r.points>c.points})[0]||null;
  var h='<div class="box"><h2>هدايا لاس 🎁</h2><p class="rwn">رصيدك <b>'+c.points+'</b> نقطة<br>٥ أكواب = مشروب مجاني · النقاط = هدايا</p>';
  if(nxt){var pc=Math.min(100,Math.round(c.points/nxt.points*100));h+='<div class="goal"><div class="gt"><span style="color:var(--ink);font-weight:400">هديتك القادمة: <b>'+esc(nxt.name)+'</b></span><span>باقي '+(nxt.points-c.points)+' نقطة</span></div><div class="bar"><i style="width:'+pc+'%"></i></div></div>'}
  else h+='<div class="goal"><div class="gt"><b>اختر أي هدية تحبها 🎉</b></div></div>';
  if(!c.showAll){
   var feat=aff.slice(-2).reverse();if(nxt)feat.push(nxt);
-  for(var i=0;i<rw.length&&feat.length<3;i++){if(feat.indexOf(rw[i])<0&&(!nxt||rw[i].points>nxt.points||!aff.length))feat.push(rw[i])}
+  for(var i=0;i<av.length&&feat.length<3;i++){if(feat.indexOf(av[i])<0&&(!nxt||av[i].points>nxt.points||!aff.length))feat.push(av[i])}
   h+='<div class="rwg">'+feat.map(tile).join('')+'</div><button type="button" class="pri alt" id="rwall">عرض كل الهدايا ('+rw.length+')</button>'}
  else{
   h+='<div class="chips">'+GRP.map(function(x){return '<button type="button" class="rwt'+(x[0]===g?' on':'')+'" data-g="'+x[0]+'">'+x[1]+'</button>'}).join('')+'</div><div class="rwg">'
@@ -764,11 +768,11 @@ function bindRw(c){
  if($('rwall'))$('rwall').onclick=function(){c.showAll=true;paintRw(c)};
  if($('rwless'))$('rwless').onclick=function(){c.showAll=false;paintRw(c);$('rwbox').scrollIntoView({behavior:'smooth'})};
  document.querySelectorAll('.rwc').forEach(function(t){t.onclick=function(){openReward(c,Number(t.dataset.id))}})}
-function openReward(c,id){var r=(c.rewards||[]).filter(function(x){return x.id===id})[0];if(!r)return;var ok=c.points>=r.points;
+function openReward(c,id){var r=(c.rewards||[]).filter(function(x){return x.id===id})[0];if(!r)return;var ok=r.stock&&c.points>=r.points;
  var o=document.createElement('div');o.className='rwov';o.id='rwov';
  o.innerHTML='<div class="rws" role="dialog">'+(r.img?'<img alt="" src="/rewards/'+r.id+'.jpg">':'<div class="ph"></div>')+'<h3>'+esc(r.name)+'</h3>'+(r.en?'<small>'+esc(r.en)+'</small>':'')+'<div class="pts">'+r.points+' نقطة</div>'
   +(ok?'<div class="after">رصيدك بعد الاستبدال: '+(c.points-r.points)+' نقطة</div><div class="tell" id="rwtell">اضغط «اطلبه من الكاشير» وسيظهر لك كود QR، أعطه للكاشير ليمسحه</div><button type="button" class="pri alt" id="rwreq">اطلبه من الكاشير</button>'
-      :'<div class="need">باقي لك '+(r.points-c.points)+' نقطة للحصول عليه<br>رصيدك الآن '+c.points+' نقطة</div>')
+      :!r.stock?'<div class="need">غير متاح حاليًا<br>سيتوفر قريبًا</div>':'<div class="need">باقي لك '+(r.points-c.points)+' نقطة للحصول عليه<br>رصيدك الآن '+c.points+' نقطة</div>')
   +'<button type="button" class="pri" id="rwx">إغلاق</button></div>';
  document.body.appendChild(o);
  function close(){var e=$('rwov');if(e)e.parentNode.removeChild(e)}
@@ -856,7 +860,7 @@ function render(c){cur=c;
  if(c.requested&&c.points>=c.requested.points)h+='<div class="reqbox">🎁 العميل طلب: <b>'+esc(c.requested.name)+'</b> · '+c.requested.points+' نقطة'+(c.qr_token?'<div class="msg ok" style="margin-top:8px">تم التحقق بكود العميل ✔</div>':'<label>آخر 4 أرقام من جوال العميل</label><input id="rl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off">')+'<button class="pri alt big" id="rq">تأكيد الاستبدال</button></div>';
  if(c.free_drinks)h+='<div class="msg ok">🎉 المشروب التالي مجاني</div>'+(c.free_token?'<div class="msg ok">تم التحقق بكود العميل ✔</div>':'<label>آخر 4 أرقام من جوال العميل</label><input id="l4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off">')+'<button class="pri alt big" id="rd">استبدال المشروب المجاني</button>';
  h+='<label>'+(c.free_drinks?'فاتورة جديدة بدون استبدال الآن (نقاط فقط)':'مبلغ الفاتورة (ريال)')+'</label><input id="am" class="num big" inputmode="decimal" autocomplete="off"><p class="pv" id="pv"></p><button class="pri big'+(c.free_drinks?' alt':'')+'" id="st">'+(c.free_drinks?'إضافة النقاط فقط':'إضافة ختم')+'</button>';
- var aff=(c.rewards||[]).filter(function(r){return r.points<=c.points});
+ var aff=(c.rewards||[]).filter(function(r){return r.stock&&r.points<=c.points});
  if(aff.length)h+='<details style="margin-top:16px"><summary style="cursor:pointer;font-weight:600">استبدال النقاط بمنتج ('+aff.length+' متاح)</summary><label>المنتج</label><select id="pr">'+aff.map(function(r){return '<option value="'+r.id+'">'+esc(r.name)+' · '+r.points+' نقطة</option>'}).join('')+'</select><label>آخر 4 أرقام من جوال العميل</label><input id="pl4" class="num big" inputmode="numeric" maxlength="4" autocomplete="off"><button class="pri alt big" id="pd">استبدال بالنقاط</button></details>';
  $('cust').innerHTML=h;$('cust').classList.remove('hide');$('reg').classList.add('hide');
  if($('rq')){$('rq').onclick=redeemReq;if($('rl4'))$('rl4').onkeydown=function(e){if(e.key==='Enter')redeemReq()}}
@@ -977,8 +981,8 @@ async function load(){
 $('br').onchange=load;
 function rmsg(t,ok){var m=$('rwm');m.textContent=t||'';m.className='msg '+(ok?'ok':'err')+(t?'':' hide')}
 async function loadRewards(){try{var d=await call('/api/admin/rewards');
- $('rw').innerHTML='<tr><th>المنتج</th><th>النقاط</th><th>معروض</th><th></th></tr>'+d.items.map(function(r){return '<tr data-id="'+r.id+'"><td><input class="rn" value="'+esc(r.name)+'"></td><td><input class="rp num" inputmode="numeric" value="'+r.points+'" style="max-width:90px"></td><td><input type="checkbox" class="ra"'+(r.active?' checked':'')+' style="width:auto"></td><td><button class="pri rs" style="width:auto;margin:0;padding:6px 14px">حفظ</button></td></tr>'}).join('');
- document.querySelectorAll('.rs').forEach(function(b){b.onclick=async function(){var tr=b.closest('tr');try{await post('/api/admin/rewards',{id:tr.dataset.id,name:tr.querySelector('.rn').value,points:Number(tr.querySelector('.rp').value),active:tr.querySelector('.ra').checked});b.textContent='✔';rmsg('')}catch(e){b.textContent='✖';rmsg(e.message)}setTimeout(function(){b.textContent='حفظ'},1200)}})}catch(e){}}
+ $('rw').innerHTML='<tr><th>المنتج</th><th>النقاط</th><th>معروض</th><th>متوفر</th><th></th></tr>'+d.items.map(function(r){return '<tr data-id="'+r.id+'"><td><input class="rn" value="'+esc(r.name)+'"></td><td><input class="rp num" inputmode="numeric" value="'+r.points+'" style="max-width:90px"></td><td><input type="checkbox" class="ra"'+(r.active?' checked':'')+' style="width:auto"></td><td><input type="checkbox" class="rk"'+(r.in_stock?' checked':'')+' style="width:auto"></td><td><button class="pri rs" style="width:auto;margin:0;padding:6px 14px">حفظ</button></td></tr>'}).join('');
+ document.querySelectorAll('.rs').forEach(function(b){b.onclick=async function(){var tr=b.closest('tr');try{await post('/api/admin/rewards',{id:tr.dataset.id,name:tr.querySelector('.rn').value,points:Number(tr.querySelector('.rp').value),active:tr.querySelector('.ra').checked,in_stock:tr.querySelector('.rk').checked});b.textContent='✔';rmsg('')}catch(e){b.textContent='✖';rmsg(e.message)}setTimeout(function(){b.textContent='حفظ'},1200)}})}catch(e){}}
 $('rwa').onclick=async function(){try{await post('/api/admin/rewards',{name:$('rwn').value,points:Number($('rwp').value)});$('rwn').value=$('rwp').value='';rmsg('تمت الإضافة ✔',true);loadRewards()}catch(e){rmsg(e.message)}};
 var editId=null;
 function cmsg(t,ok){var m=$('cmsg');m.textContent=t||'';m.className='msg '+(ok?'ok':'err')+(t?'':' hide')}

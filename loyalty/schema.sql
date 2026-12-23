@@ -71,8 +71,10 @@ CREATE TABLE IF NOT EXISTS rewards (
   id     INTEGER PRIMARY KEY AUTOINCREMENT,
   name   TEXT NOT NULL UNIQUE,
   points INTEGER NOT NULL,
-  active INTEGER NOT NULL DEFAULT 1
+  active INTEGER NOT NULL DEFAULT 1,
+  in_stock INTEGER NOT NULL DEFAULT 1   -- 0 = shown to customers as "not available now"
 );
+-- (already-created table: ALTER TABLE rewards ADD COLUMN in_stock INTEGER NOT NULL DEFAULT 1;)
 INSERT OR IGNORE INTO rewards (name, points) VALUES
   ('براوني بايتس', 72), ('ميني كوكيز', 72), ('إسبريسو', 88), ('ساندوتش كوكيز', 88),
   ('قهوة اليوم حار كبير', 100), ('أمريكانو', 100), ('قهوة اليوم بارد كبير', 100),
@@ -96,6 +98,21 @@ CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- coffee beans and granola (ids 29-40)
+INSERT OR IGNORE INTO rewards (name, points) VALUES
+  ('جرانولا لاس', 189),
+  ('أثيوبي - همبيلا - مجفف · 250غم', 476),
+  ('أثيوبي - همبيلا - مجفف · 1كغم', 1414),
+  ('سلڤادوري - لاماجادا - مغسول · 250غم', 441),
+  ('سلڤادوري - لاماجادا - مغسول · 1كغم', 1246),
+  ('كولومبي - مونتي - مجفف · 250غم', 490),
+  ('كولومبي - مونتي - مجفف · 1كغم', 1456),
+  ('يمني - مجفف لاهوائي · 125غم', 469),
+  ('كولومبي - كاستيلينا - إنفيوجن · 125غم', 490),
+  ('كولومبي - ميلو يلو - إنفيوجن · 125غم', 427),
+  ('أوغندي - روينزوري - مجفف · 250غم', 364),
+  ('أوغندي - روينزوري - مجفف · 1كغم', 1057);
 
 INSERT OR IGNORE INTO branches (name) VALUES ('العليا'), ('الملقا'), ('جدة');
 
